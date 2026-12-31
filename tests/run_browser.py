@@ -21,8 +21,9 @@ from drive_maintenance import drive_maintenance
 from onceseen.install import temporary_registration
 
 SMOKE = ("Q00", "Q01", "Q02", "Q17", "Q17b")
-CASES = (*SMOKE, "Q03", "Q04", "Q07", "Q09", "Q10", "Q11", "Q12",
-         "Q13a", "Q13b", "Q13c", "Q14", "Q16", "W01a", "W01b", "W01c", "W02", "W03")
+RECOVERY = ("W02", "Q12", "Q12b", "Q12c")
+CASES = (*SMOKE, "Q03", "Q04", "Q07", "Q09", "Q10", "Q11", "Q12", "Q12b", "Q12c",
+         "Q13a", "Q13b", "Q13c", "Q14", "Q16", "W01a", "W01b", "W01c", "W01d", "W02", "W03")
 
 
 def wait_for_shutdown(home):
@@ -58,9 +59,27 @@ def exercise_recovery(bundle, home, name):
     db = home / "articles.db"
     if not db.is_file() or not (home / ".lab").is_file():
         raise RuntimeError("missing test collection")
-    if name == "Q12":
+    if name != "W02":
         with closing(sqlite3.connect(db)) as conn:
-            conn.execute(f"DROP TABLE {_index('alpha.test')}")
+            table = _index("alpha.test")
+            if name == "Q12":
+                conn.execute(f"DROP TABLE {table}")
+            elif name == "Q12b":
+                # Both row count and FTS's own integrity check must still pass.
+                changed = conn.execute(f"""
+                    UPDATE {table} SET terms='unrelated' WHERE rowid=(
+                        SELECT id FROM versions WHERE url='https://alpha.test/articles/17'
+                    )
+                """)
+                if changed.rowcount != 1 or conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] != 2:
+                    raise AssertionError("expected one wrong entry in a two-version index")
+                conn.execute(f"INSERT INTO {table}({table}) VALUES('integrity-check')")
+            elif name == "Q12c":
+                changed = conn.execute("UPDATE versions SET body='[]' WHERE url='https://alpha.test/articles/17'")
+                if changed.rowcount != 1:
+                    raise AssertionError("expected one damaged version")
+            else:
+                raise ValueError("unknown recovery test")
             conn.commit()
         return
     command = [str(bundle / "OnceSeen.exe"), "--serve"]
@@ -97,7 +116,7 @@ def run_case(bundle, name, demo, check_demo, evidence=None):
                 path.write_text(json.dumps(manifest), encoding="utf-8")
             worker = extension / "background.js"
             shim = (ROOT / "tests" / "worker-probe.js").read_text(encoding="utf-8")
-            if name == "Q10":
+            if name in ("Q10", "W03"):
                 shim = "globalThis.labLateSearch = true;\n" + shim
             worker.write_text(shim + worker.read_text(encoding="utf-8"), encoding="utf-8")
             args = ["node", "tests/browser.mjs", str(extension), str(home), name]
@@ -106,8 +125,8 @@ def run_case(bundle, name, demo, check_demo, evidence=None):
             if evidence:
                 args.append(str(evidence))
             subprocess.run(args, cwd=ROOT, check=True, timeout=720 if demo else 120)
-            if name in ("W02", "Q12", "W01a", "W01b"):
-                if name in ("W02", "Q12"):
+            if name in RECOVERY or name in ("W01a", "W01b", "W01d"):
+                if name in RECOVERY:
                     exercise_recovery(bundle, home, name)
                 else:
                     wait_for_shutdown(home)
@@ -122,7 +141,7 @@ def run_case(bundle, name, demo, check_demo, evidence=None):
         markers = ["蓝杉九四七", "量子传感器"]
         if name == "Q00":
             markers.extend(["图二把长期记忆分为三类。", "给助手一段更长的过去"])
-        if name in ("W01a", "W01b"):
+        if name in ("W01a", "W01b", "W01d"):
             markers.append("灰鹭五八")
         if name in ("Q10", "Q11", "Q16"):
             markers.extend(["工作记忆的容量", "忽略要求"])

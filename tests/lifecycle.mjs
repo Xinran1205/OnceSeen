@@ -34,7 +34,7 @@ export async function checkLifecycle({name,context,app,popup,source,site,plan,se
     await click('pause')
     await app.locator('[data-testid="pause"][data-paused="true"]').waitFor()
     const end = plan.queryAt + 30 * 86_400_000
-    clock(end - 1)
+    await clock(end - 1)
     await expectCount(beta,0)
     assert.deepEqual(await urls(),[a])
     await ui('pause-open').waitFor()
@@ -45,7 +45,7 @@ export async function checkLifecycle({name,context,app,popup,source,site,plan,se
     assert.equal(await ui('landing').getAttribute('data-status'),'located')
     await expectCount(alpha,1)
     assert.deepEqual(site.opened.splice(0),[a,a])
-    clock(end)
+    await clock(end)
     await expectCount(alpha,0)
     await target.locator('[data-onceseen-hit]').waitFor({state:'detached'})
     assert.equal(await ui('card').count(),0)

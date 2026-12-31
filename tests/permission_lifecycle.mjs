@@ -6,6 +6,65 @@ const beta = 'beta.test'
 const oldWord = '灰鹭五八'
 const newWord = '紫藤七三'
 
+const pattern = host => 'https://' + host + '/*'
+const inactive = (app, host, held = false) =>
+  app.locator(`[data-testid="site-${host}"][data-enabled="false"][data-held="${held}"]`).waitFor()
+
+// 只在本次临时配置里操作准确扩展的可见开关。另用只读 API 核对实际获准的全部主机。
+async function siteControls({context, popup, origin}, action) {
+  const id = new URL(origin).hostname
+  assert.equal(await popup.evaluate(() => chrome.runtime.id), id)
+  const page = await context.newPage()
+  try {
+    await page.goto('chrome://extensions/?id=' + id)
+    await page.getByRole('heading', { name: 'OnceSeen · 曾见', exact: true }).waitFor()
+    const toggle = (host, checked) => page.getByRole('switch', {
+      name: pattern(host), exact: true, checked, disabled: false
+    })
+    const check = (...hosts) => popup.waitForFunction(async expected => {
+      const { origins } = await chrome.permissions.getAll()
+      return origins.length === expected.length && expected.every(item => origins.includes(item))
+    }, hosts.map(pattern))
+    await action(page, toggle, check)
+  } finally {
+    await page.close()
+  }
+}
+
+export async function prepareSiteControls(options) {
+  // Chrome 161 的总开关默认开启，此时不能单独切换乙站。关闭会同时撤销两站，
+  // 所以必须在空库操作，逐站恢复并再次确认产品许可，之后才从头重放浏览经历。
+  const {app, click, expectCount} = options
+  for (const host of [alpha, beta]) await expectCount(host, 0)
+  await siteControls(options, async (page, toggle, check) => {
+    await check(alpha, beta)
+    await page.getByRole('switch', { name: /^自动允许访问以下网站/, checked: true }).click()
+    await check()
+    for (const host of [alpha, beta]) await inactive(app, host)
+    await toggle(alpha, false).click()
+    await check(alpha)
+    await toggle(beta, false).click()
+    await check(alpha, beta)
+  })
+  await app.bringToFront()
+  for (const host of [alpha, beta]) {
+    await inactive(app, host)
+    await click('grant-' + host)
+    await expectCount(host, 0)
+  }
+}
+
+export async function setBetaAccess(options, enabled) {
+  await siteControls(options, async (_, toggle, check) => {
+    await toggle(alpha, true).waitFor()
+    await toggle(beta, !enabled).click()
+    await toggle(beta, enabled).waitFor()
+    await toggle(alpha, true).waitFor()
+    if (enabled) await check(alpha, beta)
+    else await check(alpha)
+  })
+}
+
 async function checkOtherProfile(context, dist, origin) {
   // 同一扩展 ID 与本机程序，另一个由 Playwright 管理的空配置文件。
   const other = await context.browser().browserType().launchPersistentContext('', {
@@ -33,11 +92,11 @@ export async function checkPermissions({
   name, resume, context, app, popup, source, site, plan, search, empty, ui, click,
   expectCount, clock, grant, origin, dist, checkToolbar
 }) {
-  assert.ok(['W01a', 'W01b', 'W01c'].includes(name))
+  assert.ok(['W01a', 'W01b', 'W01c', 'W01d'].includes(name))
+  const settings = name === 'W01d'
+  const online = name === 'W01a' || settings
   const worker = context.serviceWorkers()[0]
   const betaOrigin = { origins: ['https://beta.test/*'] }
-  const station = (host, held) =>
-    app.locator(`[data-testid="site-${host}"][data-enabled="false"][data-held="${held}"]`).waitFor()
   const urls = async word => (await search(word, 'all')).map(card => card.url)
   const unchangedAlpha = async () => {
     await expectCount(alpha, 2)
@@ -46,7 +105,7 @@ export async function checkPermissions({
   }
 
   if (!resume) {
-    // 只建立本站弹窗需要的前台标签，不新增甲站事件。三组各自证明旧词存在。
+    // 只建立本站弹窗需要的前台标签，不新增甲站事件。各组独立证明旧词存在。
     await click('pause')
     await app.locator('[data-testid="pause"][data-paused="true"]').waitFor()
     const alphaTab = await context.newPage()
@@ -60,7 +119,7 @@ export async function checkPermissions({
     await expectCount(beta, 2)
     assert.deepEqual(await urls(oldWord), [plan.pages.B1.url])
 
-    if (name !== 'W01a') {
+    if (!online) {
       await worker.evaluate(() => globalThis.labBreak())
       await app.getByText('会话已结束', { exact: false }).waitFor()
       assert.equal(await ui('card').count(), 0)
@@ -85,7 +144,8 @@ export async function checkPermissions({
     }
 
     // 只动浏览器权限，不走产品里的“忘记本站”。
-    assert.ok(await popup.evaluate(p => chrome.permissions.remove(p), betaOrigin))
+    if (settings) await setBetaAccess({context, popup, origin}, false)
+    else assert.ok(await popup.evaluate(p => chrome.permissions.remove(p), betaOrigin))
     assert.equal(await popup.evaluate(p => chrome.permissions.contains(p), betaOrigin), false)
     if (name === 'W01b') {
       // 退出浏览器前，必须已持久记录失效代次，不能靠恢复时仍缺权限来猜。
@@ -95,22 +155,28 @@ export async function checkPermissions({
       }, beta)
       return
     }
-    await station(beta, false)
+    await inactive(app, beta)
     assert.equal(await ui('card').count(), 0)
     assert.equal(await empty(oldWord, 'all'), 'no-match')
     await unchangedAlpha()
-    await grant(beta)
+    if (settings) {
+      await setBetaAccess({context, popup, origin}, true)
+      await inactive(app, beta)
+      assert.equal(await empty(oldWord, 'all'), 'no-match')
+      await inactive(app, beta)
+      await click('grant-' + beta)
+    } else await grant(beta)
     await expectCount(beta, 0)
     assert.equal(await empty(oldWord, 'all'), 'no-match')
     return
   }
 
-  // W01a 在上次关闭前已重新授权。W01b 只恢复了 Chrome 权限，
+  // W01a/d 在上次关闭前已重新授权。W01b 只恢复了 Chrome 权限，
   // 已确认的撤销不允许被当成“可继续使用”的旧许可。
   assert.notEqual(name, 'W01c')
   assert.ok(await popup.evaluate(p => chrome.permissions.contains(p), betaOrigin))
-  await station(alpha, true)
-  await station(beta, name === 'W01a')
+  await inactive(app, alpha, true)
+  await inactive(app, beta, online)
   assert.ok(await ui('query').isDisabled())
   await grant(alpha)
   await expectCount(alpha, 2)
@@ -119,7 +185,7 @@ export async function checkPermissions({
   await unchangedAlpha()
   assert.equal(await empty(oldWord, 'all'), 'no-match')
   if (name === 'W01b') {
-    clock(plan.queryAt + 60_000)
+    await clock(plan.queryAt + 60_000)
     site.show({ ...plan.pages.B1, p3: newWord })
     await source.bringToFront()
     await source.goto(plan.pages.B1.url)

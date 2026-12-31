@@ -162,6 +162,14 @@ class MemoryTests(unittest.TestCase):
         self.visit("correct", B, ms(25))
         self.assertEqual([c["event"] for c in self.find("“长期记忆”")["cards"]], ["correct"])
 
+    def test_unsearchable_clues_are_not_reported_as_no_match(self):
+        self.base()
+        for clue in ("上周", "图", "“图”", "…"):
+            self.assertEqual(self.find(clue).get("guidance"), "addWords")
+        self.assertEqual(self.find("".join(chr(0x4e00 + i) for i in range(130))).get("guidance"), "shorten")
+        self.assertNotIn("guidance", self.find("量子传感器"))
+        self.assertEqual(self.find("图二")["cards"][0]["index"], 1)
+
     def test_host_scope_precedes_search_and_ranking(self):
         self.visit("a", A, ms(24))
         scoped = self.find(hosts=["alpha.test"])
@@ -254,7 +262,7 @@ class MemoryTests(unittest.TestCase):
         self.memory.rebuild()
         self.assertEqual([c["url"] for c in self.find()["cards"]], [A])
 
-    def test_explicit_rebuild_corrects_equal_count_wrong_terms(self):
+    def test_equal_count_wrong_terms_fail_before_rebuild_even_when_fts_agrees(self):
         self.visit("a", A, ms(24), ["alphauniqueanchor"])
         self.assertEqual(self.find("alphauniqueanchor")["cards"][0]["url"], A)
         db = sqlite3.connect(self.path)
@@ -263,13 +271,61 @@ class MemoryTests(unittest.TestCase):
             with db:
                 db.execute(f"UPDATE {table} SET terms='unrelated'")
             self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 1)
+            # Updating the virtual table also updates its postings. FTS agrees
+            # with itself, but the source still contains alphauniqueanchor.
+            with db:
+                db.execute(f"INSERT INTO {table}({table}) VALUES('integrity-check')")
         finally:
             db.close()
-        # Row counts alone cannot establish completeness. Rebuild from source
-        # and verify both directions without requiring corruption to go unnoticed.
+        for query in ("alphauniqueanchor", "unrelated"):
+            with self.assertRaises(sqlite3.DatabaseError):
+                self.find(query)
+            self.assertFalse(self.memory._db.in_transaction)
         self.memory.rebuild()
         self.assertEqual(self.find("alphauniqueanchor")["cards"][0]["url"], A)
         self.assertEqual(self.find("unrelated")["cards"], [])
+
+    def test_cold_check_pairs_each_row_with_its_version_and_stays_in_scope(self):
+        self.visit("a", A, ms(24), ["alphauniqueanchor"])
+        self.visit("c", C, ms(25), ["otheranchor"])
+        self.visit("b", B, ms(29))
+        self.memory.close()
+        db = sqlite3.connect(self.path)
+        try:
+            with db:
+                table, = db.execute("SELECT name FROM sqlite_schema WHERE sql LIKE 'CREATE VIRTUAL TABLE%fts5%' ORDER BY rowid LIMIT 1").fetchone()
+                (one,), (two,) = db.execute(f"SELECT terms FROM {table} ORDER BY rowid")
+                db.execute(f"UPDATE {table} SET terms=CASE WHEN rowid=1 THEN ? ELSE ? END", (two, one))
+        finally:
+            db.close()
+        self.memory = Memory(self.path, tz=LOCAL)
+        self.assertEqual(self.find(hosts=["beta.test"])["cards"][0]["url"], B)
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.find("alphauniqueanchor")
+        self.memory.rebuild()
+        self.assertEqual(self.find("alphauniqueanchor")["cards"][0]["url"], A)
+        self.assertEqual(self.find("otheranchor")["cards"][0]["url"], C)
+
+    def test_damaged_postings_fail_even_when_stored_terms_match(self):
+        self.visit("a", A, ms(24), ["alphauniqueanchor"])
+        self.assertEqual(self.find("alphauniqueanchor")["cards"][0]["url"], A)
+        db = sqlite3.connect(self.path)
+        try:
+            table, = db.execute("SELECT name FROM sqlite_schema WHERE sql LIKE 'CREATE VIRTUAL TABLE%fts5%'").fetchone()
+            original, = db.execute(f"SELECT terms FROM {table}").fetchone()
+            with db:
+                db.execute(f"UPDATE {table} SET terms='altered'")
+            # Only restore the text in this disposable table. The postings still
+            # describe 'altered', although row counts and every term now agree.
+            with db:
+                db.execute(f"UPDATE {table}_content SET c0=?", (original,))
+            self.assertEqual(db.execute(f"SELECT count(*) FROM {table}('alphauniqueanchor')").fetchone()[0], 0)
+        finally:
+            db.close()
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.find("absent")
+        self.memory.rebuild()
+        self.assertEqual(self.find("alphauniqueanchor")["cards"][0]["url"], A)
 
     def test_silent_index_loss_and_damaged_source_do_not_report_no_matches(self):
         self.visit("a", A, ms(24))
@@ -319,8 +375,14 @@ class MemoryTests(unittest.TestCase):
         self.visit("keep", B, ms(25))
         db = self.memory._db
         with db:
-            db.execute("DELETE FROM events WHERE event IN ('gone', 'lost')")
+            db.execute("DELETE FROM events WHERE event='lost'")
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.find("unlinkeduniquemarker")
+        with db:
+            db.execute("DELETE FROM events WHERE event='gone'")
             db.execute("DELETE FROM versions WHERE url=?", (A,))
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.find("unlinkeduniquemarker")
         self.memory.rebuild()
         self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0], 1)
         self.assertNotIn(b"orphanuniquemarker", self.path.read_bytes())
@@ -329,6 +391,8 @@ class MemoryTests(unittest.TestCase):
         with db:
             db.execute("DELETE FROM events")
             db.execute("DELETE FROM versions")
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.find("记忆")
         self.memory.rebuild()
         self.assertEqual(db.execute("SELECT name FROM sqlite_schema WHERE name GLOB 'fts_*'").fetchall(), [])
 

@@ -7,6 +7,7 @@
   }
   chrome.idle.onStateChanged.addListener = listener => { globalThis.labIdle = listener }
   const counts = globalThis.labCounts = { extracted: 0, sent: 0 }
+  const session = globalThis.labSession = { searches: 0, releases: 0 }
   const message = chrome.tabs.sendMessage.bind(chrome.tabs)
   chrome.tabs.sendMessage = async (...args) => {
     const reply = await message(...args)
@@ -25,8 +26,8 @@
     globalThis.labBreak = () => send({op:'_close'})
     let drop = false
     if ((globalThis.labOfflineStart && !oldRemoval) || globalThis.labLateSearch) {
-      // W01b breaks the bridge after the receipt. Q10 holds one successful
-      // search reply until another view has started forgetting its source.
+      // W01b breaks the bridge after the receipt. Q10 and W03 hold a real
+      // search reply until its source is forgotten or its view is frozen.
       const add = port.onMessage.addListener.bind(port.onMessage)
       const remove = port.onMessage.removeListener.bind(port.onMessage)
       const listeners = new WeakMap()
@@ -51,6 +52,8 @@
     }
     port.postMessage = data => {
       if (data?.paragraphs) counts.sent++
+      if (data.op === 'search') session.searches++
+      if (data.op === 'release') session.releases++
       if (globalThis.labBreakOnForget && data.op === 'forget') return globalThis.labBreak()
       if (globalThis.labOfflineStart && !oldRemoval && data.removed?.['beta.test']) {
         oldRemoval = data.removed

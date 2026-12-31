@@ -3,10 +3,10 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { assertFirstDay, assertHardWeek, assertRecall, routeArticles, scenario } from './scenarios.mjs'
+import { assertFirstDay, assertHardWeek, assertRecall, routeArticles, scenario, setClock } from './scenarios.mjs'
 
 const { chromium } = createRequire(new URL('../extension/package.json', import.meta.url))('playwright')
 const [extension, data, name, mode, profile, evidence] = process.argv.slice(2)
@@ -15,9 +15,10 @@ const demo = mode === '--demo'
 const trial = {run:randomUUID(), name, fixture:2, queries:[], opens:[]}
 const retrieval = ['Q03','Q04','Q07','Q13a','Q13b','Q13c','Q14'].includes(name)
 const lifecycle = ['Q10','Q11','Q16'].includes(name)
-const permissions = ['W01a','W01b','W01c'].includes(name)
-assert.ok(extension && data && (retrieval || lifecycle || permissions ||
-  ['Q00','Q01','Q02','Q09','Q12','Q17','Q17b','W02','W03'].includes(name)),
+const recovery = ['Q12','Q12b','Q12c','W02'].includes(name)
+const permissions = ['W01a','W01b','W01c','W01d'].includes(name)
+assert.ok(extension && data && (retrieval || lifecycle || permissions || recovery ||
+  ['Q00','Q01','Q02','Q09','Q17','Q17b','W03'].includes(name)),
   'node tests/browser.mjs <extension dir> <test-data dir> <case>')
 const dist = resolve(extension)
 if (evidence) {
@@ -28,12 +29,11 @@ if (evidence) {
 assert.ok(existsSync(join(dist, 'manifest.json')), '缺少已构建的扩展')
 assert.ok(existsSync(join(data, '.lab')), '拒绝使用没有 .lab 标记的数据目录')
 const plan = name === 'Q17b' ? scenario('Q17', { swapped: false }) :
-  scenario(lifecycle || permissions || ['Q09','Q12','W02','W03'].includes(name) ? 'Q01' : name)
+  scenario(lifecycle || permissions || recovery || ['Q09','W03'].includes(name) ? 'Q01' : name)
 const origin = 'chrome-extension://jegcpgkdemfcjpbmigmlkikagjpmbomk'
-const clock = ms => {
-  const next = join(data, 'clock.next')
-  writeFileSync(next, String(ms), 'ascii')
-  renameSync(next, join(data, 'clock.txt'))
+const clock = async ms => {
+  const retries = await setClock(data, ms)
+  if (retries) trial.clockRetries = (trial.clockRetries || 0) + retries
 }
 
 const shots = !evidence && process.env.ONCESEEN_SHOTS
@@ -51,7 +51,7 @@ if (profile) {
   assert.equal(resolve(profile), resolve(dist,'../profile'))
   assert.equal(existsSync(profile), resume)
 }
-clock(resume ? plan.queryAt : name === 'Q00' ? plan.visits[0].at : plan.grantAt)
+await clock(resume ? plan.queryAt : name === 'Q00' ? plan.visits[0].at : plan.grantAt)
 const context = await chromium.launchPersistentContext(profile || '', {
   channel: 'chromium', headless: !demo, offline: true, acceptDownloads: false,
   timezoneId: plan.timeZone, locale: 'zh-CN', viewport: { width: 1360, height: 940 },
@@ -181,7 +181,7 @@ try {
   const source = await context.newPage()
   async function visit(event) {
     const page = plan.pages[event.page]
-    clock(event.at)
+    await clock(event.at)
     site.show(page)
     await source.bringToFront()
     await source.goto(page.url)
@@ -196,11 +196,15 @@ try {
     if (first) await visit(plan.visits[0])
     else counts.set('beta.test', 0)
     await app.bringToFront()
-    clock(plan.grantAt)
+    await clock(plan.grantAt)
     if (first) await grant('alpha.test','deny')
     for (const host of counts.keys()) {
       await grant(host)
       await expectCount(host, 0)
+    }
+    if (name === 'W01d') {
+      const {prepareSiteControls} = await import('./permission_lifecycle.mjs')
+      await prepareSiteControls({context,app,popup,origin,click,expectCount})
     }
     if (evidence) {
       const {startBinding} = await import('./binding.mjs')
@@ -225,7 +229,7 @@ try {
         if (binding) await binding.observe(source,event)
       }
     }
-    clock(plan.queryAt)
+    await clock(plan.queryAt)
     assert.deepEqual(site.opened.splice(0), plan.visits.map(v => plan.pages[v.page].url))
     if (first) {
       assertFirstDay({
@@ -239,6 +243,11 @@ try {
   }
 
   if (name === 'Q01') {
+    for (const clue of ['图','上周']) {
+      assert.deepEqual(await search(clue),[])
+      await ui('refine').waitFor()
+      assert.equal(await ui('no-match').count(),0)
+    }
     const across = (await search('Agent 长期')).map(c => c.url).sort()
     assert.deepEqual(across, ['https://alpha.test/articles/17', 'https://beta.test/articles/42'])
     assert.equal(await empty('MissingToken 长期','all'), 'no-match', '不能仅凭第二段入选')
@@ -281,7 +290,7 @@ try {
   } else if (name === 'Q09') {
     const {checkLandingCases} = await import('./landing.mjs')
     await checkLandingCases({context,app,popup,source,site,plan,search,click,ui,clock,expectCount,origin})
-  } else if (name === 'W02' || name === 'Q12') {
+  } else if (recovery) {
     await checkRecovery()
   } else await checkLanding()
   assert.deepEqual(site.blocked, [])
@@ -309,16 +318,37 @@ try {
     await grant('beta.test')
     await expectCount('beta.test',1)
     assert.deepEqual(await urls(), [b])
+    if (name === 'Q12b') {
+      // Only beta is proven. Repairing it must not touch the damaged alpha partition.
+      await click('settings')
+      await click('rebuild')
+      await app.getByText('已重建可查站点的索引。锁定的站点未处理。').waitFor()
+      await click('recall')
+    }
     await grant('alpha.test')
-    const damaged = name === 'Q12'
+    const damaged = name !== 'W02'
     await expectCount('alpha.test',damaged ? 2 : 1)
     if (damaged) {
       await ui('query').fill(plan.query)
       await click('search')
-      await app.getByRole('alert').getByTestId('rebuild').waitFor()
+      const error = app.getByRole('alert')
+      await error.waitFor()
       assert.equal(await ui('no-match').count(), 0)
       assert.equal(await ui('card').count(), 0)
-      await app.getByRole('alert').getByTestId('rebuild').click()
+      assert.equal(await ui('open').count(), 0)
+      await capture(app,'error')
+      if (name === 'Q12c') {
+        assert.match(await error.innerText(), /重建索引无法修复原记录/)
+        assert.equal(await error.getByTestId('rebuild').count(), 0)
+        await expectCount('alpha.test',2)
+        await click('revoke-alpha.test')
+        await click('confirm')
+        await app.locator('[data-testid="site-alpha.test"][data-enabled="false"]').waitFor()
+        assert.deepEqual(await urls(), [b])
+        assert.deepEqual(site.opened, [])
+        return
+      }
+      await error.getByTestId('rebuild').click()
     } else {
       assert.deepEqual(await search('长期记忆','week'), [])
       await click('settings')

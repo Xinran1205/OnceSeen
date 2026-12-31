@@ -5,14 +5,21 @@ import msvcrt
 import os
 from pathlib import Path
 import shutil
+import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 
+import win32api
+import win32con
 import win32pipe
+import win32process
+from win32com.client.dynamic import Dispatch
 
 from onceseen import ORIGIN, transport
 
@@ -126,23 +133,94 @@ if os.getenv("ONCESEEN_PACKED_TESTS") == "1":
             self.assertEqual((card["url"], card["quote"]), (PAGE["url"], PAGE["paragraphs"][1]))
             return card["key"]
 
+        def pair_and_observe(self, first):
+            self.assertEqual(first.send("hello", token=TOKEN), dict(ok=True, paired=False))
+            self.assertRegex(first.send("begin")["pairCode"], r"^[0-9]{6}$")
+            for _ in range(50):
+                paired = first.send("confirm")
+                if "pairCode" not in paired:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(paired, dict(ok=True, paired=True))
+            for view, scope in ((FULL, "*"), (POPUP, HOST)):
+                self.assertEqual(first.send("bind", view=view, scope=scope), OK)
+            self.assertEqual(first.send("grant", view=FULL, host=HOST, epoch=EPOCH), OK)
+            revision = first.send("status")["revision"]
+            self.assertEqual(first.send("observe", event="d" * 32, revision=revision, **PAGE), OK)
+
+        def test_no_tcp_or_udp_endpoints_sampled_during_local_queries(self):
+            """W03 snapshots can miss transient sockets and work delegated to other processes."""
+            with self.port() as port, socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+                self.pair_and_observe(port)
+                pipe = transport._open(transport._endpoint(self.home))
+                self.assertIsNotNone(pipe)
+                with closing(pipe):
+                    server = win32pipe.GetNamedPipeServerProcessId(pipe)
+                rights = win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ
+                handle = self.enterContext(closing(win32api.OpenProcess(rights, False, server)))
+                self.assertEqual(Path(win32process.GetModuleFileNameEx(handle, 0)), self.exe)
+                self.assertEqual(len({server, port.process.pid, os.getpid()}), 3)
+
+                # The harness owns both controls. No connects, accepts or datagrams.
+                tcp.bind(("127.0.0.1", 0))
+                tcp.listen()
+                udp.bind(("127.0.0.1", 0))
+                wmi = Dispatch("WbemScripting.SWbemLocator").ConnectServer(".", r"root\StandardCimv2")
+                where = " OR ".join(f"OwningProcess={pid}" for pid in (server, port.process.pid, os.getpid()))
+
+                samples = 0
+
+                def snapshot():
+                    nonlocal samples
+                    for kind, control in (("TCPConnection", tcp), ("UDPEndpoint", udp)):
+                        rows = wmi.ExecQuery(f"SELECT OwningProcess,LocalPort FROM MSFT_Net{kind} WHERE {where}")
+                        observed = [(row.OwningProcess, row.LocalPort) for row in rows]
+                        self.assertTrue((os.getpid(), control.getsockname()[1]) in observed,
+                                        f"missing loopback {kind} control")
+                        self.assertFalse(any(pid != os.getpid() for pid, _ in observed),
+                                         f"unexpected packaged {kind}")
+                    samples += 1
+
+                stop = threading.Event()
+                started = threading.Event()
+
+                def queries():
+                    pairs = 0
+                    deadline = time.monotonic() + 15
+                    while not stop.is_set():
+                        if time.monotonic() > deadline:
+                            self.fail("endpoint sampling took too long")
+                        self.search_key(port, FULL)
+                        miss = port.send("search", view=POPUP, query="量子传感器", period="all")
+                        self.assertEqual(miss["result"]["cards"], [])
+                        pairs += 1
+                        started.set()
+                    return pairs
+
+                snapshot()
+                with ThreadPoolExecutor(1) as pool:
+                    batch = pool.submit(queries)
+                    try:
+                        self.assertTrue(started.wait(15))
+                        snapshot()
+                        snapshot()
+                    finally:
+                        stop.set()
+                    pairs = batch.result(timeout=15)
+                self.assertGreaterEqual(pairs, 2)
+                self.assertEqual(port.send("forget", view=FULL, all=True), OK)
+                self.assertEqual(port.send("search", view=FULL, query="记忆", period="all")["result"]["cards"], [])
+                snapshot()
+                self.assertIsNone(port.process.poll())
+                self.assertEqual(win32process.GetExitCodeProcess(handle), win32con.STILL_ACTIVE)
+                print(json.dumps({"endpoint_snapshots": samples, "query_pairs": pairs,
+                                  "bridge_and_service_tcp_udp_observed": 0}), flush=True)
+
         def test_pairing_view_isolation_reconnect_and_invalid_frames(self):
             with self.port() as invalid:
                 self.assertEqual(invalid.send("hello", token=TOKEN, v=2), DENIED)
             with self.port() as first:
-                self.assertEqual(first.send("hello", token=TOKEN), dict(ok=True, paired=False))
-                self.assertRegex(first.send("begin")["pairCode"], r"^[0-9]{6}$")
-                for _ in range(50):
-                    paired = first.send("confirm")
-                    if "pairCode" not in paired:
-                        break
-                    time.sleep(0.01)
-                self.assertEqual(paired, dict(ok=True, paired=True))
-                for view, scope in ((FULL, "*"), (POPUP, HOST)):
-                    self.assertEqual(first.send("bind", view=view, scope=scope), OK)
-                self.assertEqual(first.send("grant", view=FULL, host=HOST, epoch=EPOCH), OK)
-                revision = first.send("status")["revision"]
-                self.assertEqual(first.send("observe", event="d" * 32, revision=revision, **PAGE), OK)
+                self.pair_and_observe(first)
                 full = self.search_key(first, FULL)
                 popup = self.search_key(first, POPUP)
                 self.assertEqual(first.send("open", view=POPUP, key=full), DENIED)

@@ -308,6 +308,54 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.browser.send("rebuild", view=FULL), OK)
         self.assertEqual(self.search()["cards"][0]["url"], PAGE["url"])
 
+    def test_repair_cannot_read_locked_sources_or_hide_an_incomplete_search(self):
+        self.pair()
+        self.grant(BETA, "d" * 32)
+        self.assertEqual(self.observe(), OK)
+        self.assertEqual(self.observe(2, OTHER), OK)
+        self.assertEqual(self.search("灰鹭五八")["cards"][0]["url"], OTHER["url"])
+        opening = self.open_first(POPUP)
+        db = sqlite3.connect(self.home / "articles.db")
+        try:
+            with db:
+                table, = db.execute("SELECT name FROM sqlite_schema WHERE sql LIKE 'CREATE VIRTUAL TABLE%fts5%' ORDER BY rowid DESC LIMIT 1").fetchone()
+                db.execute(f"UPDATE {table} SET terms='wrong'")
+        finally:
+            db.close()
+        # A healthy matching source must not disguise a broken second source.
+        self.assertEqual(self.browser.send("search", query="记忆", period="all", view=FULL), STORAGE)
+        self.assertEqual(self.browser.send("verify", key=opening, **PAGE), DENIED)
+        self.assertEqual(self.search(view=POPUP)["cards"][0]["url"], PAGE["url"])
+        self.assertEqual(self.browser.send("rebuild", view=POPUP), DENIED)
+        beta_epoch = self.browser.proof.pop(BETA)
+        self.assertEqual(self.browser.send("rebuild", view=FULL), OK)
+        self.assertEqual(self.search()["cards"][0]["url"], PAGE["url"])
+        self.browser.proof[BETA] = beta_epoch
+        self.assertEqual(self.browser.send("search", query="灰鹭五八", period="all", view=FULL), STORAGE)
+        self.assertEqual(self.browser.send("rebuild", view=FULL), OK)
+        self.assertEqual(self.search("灰鹭五八")["cards"][0]["url"], OTHER["url"])
+
+    def test_source_mismatch_cannot_be_repaired_or_disclosed_to_another_host(self):
+        self.pair()
+        self.grant(BETA, "d" * 32)
+        self.assertEqual(self.observe(), OK)
+        key = self.search(view=POPUP)["cards"][0]["key"]
+        db = sqlite3.connect(self.home / "articles.db")
+        try:
+            with db:
+                db.execute("UPDATE versions SET url=?", (OTHER["url"],))
+        finally:
+            db.close()
+        error = {"ok": False, "error": "source"}
+        self.assertEqual(self.browser.send("search", query="记忆", period="all", view=POPUP), error)
+        self.assertEqual(self.browser.send("search", query="记忆", period="all", view=FULL), error)
+        self.assertEqual(self.browser.send("open", view=POPUP, key=key), DENIED)
+        self.assertEqual(self.browser.send("rebuild", view=FULL), error)
+        self.assertEqual(self.svc.memory.count(ALPHA), 1)
+        self.assertEqual(self.browser.send("forget", view=FULL, host=ALPHA), OK)
+        self.assertEqual(self.search()["cards"], [])
+        self.assertEqual(self.browser.send("rebuild", view=FULL, proof={}), DENIED)
+
     def assert_library_refused_unchanged(self):
         def snapshot():
             return {path.name: path.read_bytes() for path in self.home.iterdir()}

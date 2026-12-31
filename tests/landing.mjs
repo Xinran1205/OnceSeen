@@ -52,12 +52,12 @@ export async function checkLandingCases({context, app, popup, source, site, plan
   const changed = {...A1, p2:'修订后只讨论短期缓存。'}
   // An already duplicated paragraph, so a changed-version check cannot mask a bad locator.
   const twin = {...A1, url:'https://alpha.test/articles/98', p2:'山雀两次归巢。', p3:'山雀两次归巢。'}
-  clock(plan.queryAt - 60_000)
+  await clock(plan.queryAt - 60_000)
   site.show(twin)
   await source.bringToFront()
   await source.goto(twin.url)
   await expectCount('alpha.test', 3)
-  clock(plan.queryAt)
+  await clock(plan.queryAt)
   assert.deepEqual(site.opened.splice(0), [twin.url])
   await app.bringToFront()
   await click('pause')

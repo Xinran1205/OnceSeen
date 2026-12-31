@@ -23,6 +23,7 @@ export type State = {
   pairCode?: string
   result?: {
     cards: Card[]
+    guidance?: 'addWords' | 'shorten'
     ambiguous: boolean
     period: Period | 'prefer'
     start: number | null
@@ -46,13 +47,22 @@ export function connect(render: (state: State) => void) {
   let closed = false
   let clearing = false
   const port = chrome.runtime.connect({name: 'ui'})
-  let state: State = {popup,connected:false,paired:false,paused:false,sites:[]}
-  function lock() {
+  const empty: State = {popup,connected:false,paired:false,paused:false,sites:[]}
+  let state = empty
+  function close() {
     if (closed) return
     closed = true
-    render({popup,connected:false,paired:false,paused:false,sites:[],error:clearing
-      ? '会话已结束。清理尚未确认完成，请到维护入口核实。' : '会话已结束。'})
+    // A frozen document can outlive its port. Drop its query, cards and keys
+    // from this closure as well as clearing the rendered page.
+    state = empty
+    window.removeEventListener('pagehide', lock)
     port.disconnect()
+  }
+  function lock() {
+    if (closed) return
+    close()
+    render({...empty,error:clearing
+      ? '会话已结束。清理尚未确认完成，请到维护入口核实。' : '会话已结束。'})
   }
   window.addEventListener('pagehide', lock, {once:true})
   port.onDisconnect.addListener(lock)
@@ -81,10 +91,6 @@ export function connect(render: (state: State) => void) {
           })
       } else port.postMessage(cmd)
     },
-    close() {
-      window.removeEventListener('pagehide', lock)
-      closed = true
-      port.disconnect()
-    },
+    close,
   }
 }

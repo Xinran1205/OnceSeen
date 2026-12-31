@@ -1,0 +1,63 @@
+"""Synthetic in-memory cost of one permitted partition. No user store or network."""
+
+import json
+from pathlib import Path
+import sqlite3
+from statistics import median
+import sys
+from time import perf_counter_ns
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "native"))
+
+from onceseen.memory import Memory, _index
+
+
+def measure(paragraph):
+    host = "alpha.test"
+    table = _index(host)
+    memory = Memory(":memory:")
+    db = memory._db
+    samples = {}
+
+    def timed(name, fn):
+        start = perf_counter_ns()
+        value = fn()
+        samples.setdefault(name, []).append((perf_counter_ns() - start) / 1_000_000)
+        return value
+
+    def count():
+        expected, = db.execute("SELECT count(*) FROM versions WHERE host=?", (host,)).fetchone()
+        actual, = db.execute(f"SELECT count(*) FROM {table}").fetchone()
+        if actual != expected or actual != 1000:
+            raise AssertionError("unexpected synthetic corpus")
+
+    def fts():
+        with db:
+            db.execute(f"INSERT INTO {table}({table}) VALUES('integrity-check')")
+
+    def find():
+        result = memory.search(hosts=[host], query="anchor997", period="all", now=2)
+        if [card["event"] for card in result["cards"]] != ["997"]:
+            raise AssertionError("wrong hit")
+
+    try:
+        for i in range(1000):
+            memory.remember(event=str(i), url=f"https://{host}/articles/{i}", at=1,
+                            title=f"记忆 anchor{i}", paragraphs=[paragraph])
+        for _ in range(5):
+            timed("count", count)
+            timed("fts", fts)
+            memory._checked.clear()  # Only clear validation state. Keep the same in-memory pages.
+            timed("first", find)
+            timed("repeat", find)
+        return {label: round(median(values), 3) for label, values in samples.items()}
+    finally:
+        memory.close()
+
+
+if __name__ == "__main__":
+    # Same number of characters. Vary the number of distinct terms in each article.
+    repeated = "图二把长期记忆分为三类。" * 80
+    varied = "".join(chr(0x4e00 + i) for i in range(len(repeated)))
+    print(json.dumps(dict(sqlite=sqlite3.sqlite_version, chars=len(repeated),
+                          repeated_ms=measure(repeated), varied_ms=measure(varied))))

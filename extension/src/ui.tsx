@@ -246,6 +246,14 @@ function Matches({ answer, state, available, reset }: {
   const { cards, period, start, end, ambiguous, uncovered } = answer
   const week = period === "week" || period === "prefer"
   const noRecords = available.every(site => site.count === 0)
+  if (answer.guidance && !uncovered) {
+    const long = answer.guidance === "shorten"
+    return <Empty kind="refine"
+      title={long ? "请缩短查找线索" : "还需要一个关键词"}
+      text={long ? "这次还没开始查找。试试标题中的几个词或一句短引文。" :
+        "这次还没开始查找。请输入至少两个连续汉字，如“图二”，或一个英文单词。可以另外选择时段。"}
+    />
+  }
   if (cards.some(card => !available.some(site =>
       card.url.startsWith("https://" + site.host + "/articles/")))) {
     return <p role="alert" className="message warning">无法核实查询范围，请重新打开曾见。</p>
@@ -415,8 +423,8 @@ function Settings({ state, confirm }: { state: State, confirm: Confirm }) {
           })}>全部清除</button>
         </div>
         {!state.repair && <div className="row">
-          <div><h3>修复查找功能</h3><p>若无法查询，可用仍然有效的记录重建索引。</p></div>
-          <Rebuild busy={state.busy} />
+          <div><h3>修复查找功能</h3><p>只重建当前可查站点的索引。锁定的记录需先确认权限。</p></div>
+          <Rebuild busy={state.busy || !state.sites.some(s => s.enabled)} />
         </div>}
       </section>
       <Sources state={state} confirm={confirm} />

@@ -12,9 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import HOSTS
-from .memory import Memory, _RETENTION_MS
+from .memory import ARTICLE, InvalidSource, Memory, _RETENTION_MS
 
-_ARTICLE = re.compile(r"https://(alpha\.test|beta\.test)/articles/[0-9]{1,16}")
 _ID = re.compile(r"[a-f0-9]{32,64}")
 _TTL = 120
 
@@ -32,7 +31,7 @@ def text(value, limit):
 
 def check_page(msg):
     url = msg["url"]
-    match = _ARTICLE.fullmatch(url)
+    match = ARTICLE.fullmatch(url)
     require(match)
     paragraphs = msg["paragraphs"]
     require(isinstance(paragraphs, list) and 1 <= len(paragraphs) <= 100)
@@ -197,8 +196,10 @@ class Service:
             return {"ok": True, **self._handle(connection, message)}
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return {"ok": False, "error": "denied"}
-        except (sqlite3.Error, OSError):
+        except (sqlite3.Error, OSError) as error:
             self._discard_tickets()
+            if isinstance(error, InvalidSource) and self.state["wipe"] is None:
+                return {"ok": False, "error": "source"}
             return {"ok": False, "error": "storage"}
 
     def _handle(self, connection, m):
@@ -256,8 +257,8 @@ class Service:
             # Invalidate in-flight results across every view of the old revision.
             self._change({"end": now - _RETENTION_MS + 1})
         if op == "rebuild":
-            require(session.scopes[m["view"]] == "*")
-            self.memory.rebuild()
+            require(session.scopes[m["view"]] == "*" and active)
+            self.memory.rebuild(hosts=list(active))
             self._change()
             return {}
         if op == "status":
@@ -329,7 +330,7 @@ class Service:
             deadline, cards = session.cards[view]
             key = m["key"]
             card = cards.pop(key)
-            require(time.monotonic() < deadline and _ARTICLE.fullmatch(card["url"])[1] in allowed)
+            require(time.monotonic() < deadline and ARTICLE.fullmatch(card["url"])[1] in allowed)
             require(self.memory.valid(card["event"]))
             session.openings.clear()
             session.openings[key] = time.monotonic() + 15, card

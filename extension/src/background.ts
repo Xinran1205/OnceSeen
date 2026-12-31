@@ -1,7 +1,10 @@
 import {sites, type Command, type State} from './client'
 import {id, Native, origin, permitted, Refused} from './native'
 
-type View = {port:chrome.runtime.Port; key:string; popup:boolean; tab?:number; state:State; bound:boolean; expires?:number}
+type View = {
+  port:chrome.runtime.Port; key:string; popup:boolean; tab?:number; state:State; bound:boolean
+  expires?:number; timer?:ReturnType<typeof setTimeout>
+}
 type Pending = {key:string; url:string; host:string; tab:number; stamp:number; doc?:string}
 const article = /^https:\/\/(alpha\.test|beta\.test)\/articles\/[0-9]{1,16}$/
 const siteOf = (url?:string) => /^https:\/\/(alpha\.test|beta\.test)\//.exec(url || '')?.[1]
@@ -21,6 +24,13 @@ const initialState = chrome.idle.queryState(60).then(state => {
 })
 const delay = (ms:number) => new Promise(resolve => setTimeout(resolve,ms))
 
+function discardResult(v:View) {
+  clearTimeout(v.timer)
+  v.timer = undefined
+  v.expires = undefined
+  v.state.result = undefined
+}
+
 function invalidate() {
   stamp++
   pending = undefined
@@ -31,7 +41,7 @@ function invalidate() {
   }
   tracked.clear()
   for (const v of views) {
-    v.state.result = undefined
+    discardResult(v)
     v.state.landing = undefined
     v.state.expired = false
     v.state.repair = false
@@ -56,6 +66,8 @@ const link = new Native(() => {
 
 function retire(v:View) {
   if (!views.delete(v)) return
+  discardResult(v)
+  v.state.pairCode = undefined
   if (v.bound && link.paired) void link.call('release',{view:v.key}).catch(() => {})
   v.port.disconnect()
 }
@@ -70,12 +82,12 @@ function post(v:View, update:Partial<State> = {}) {
     saved:valid && !!v.tab && saved.has(v.tab),
     landing:valid && (!v.popup || landing?.host === current) ? landing?.value : undefined,
   }
-  if (!valid) v.state.result = undefined
+  if (!valid) discardResult(v)
   if (v.state.result && (v.expires ?? 0) <= performance.now()) {
-    v.state.result = undefined
+    discardResult(v)
     v.state.expired = true
   }
-  try { v.port.postMessage(v.state) } catch { views.delete(v) }
+  try { v.port.postMessage(v.state) } catch { retire(v) }
 }
 
 function notifyLanding(item:Pending, value: State['landing']) {
@@ -182,7 +194,7 @@ async function open(v:View,key:string) {
 async function act(v:View, cmd:Command) {
   if (v.state.busy || locked) return
   if (cmd.type === 'search' || cmd.type === 'forget' || cmd.type === 'revoke') {
-    v.state.result = undefined
+    discardResult(v)
     landing = undefined
   }
   post(v,{busy:true,notice:undefined,error:undefined,expired:false,repair:false})
@@ -221,11 +233,11 @@ async function act(v:View, cmd:Command) {
           const [now] = await chrome.tabs.query({active:true,lastFocusedWindow:true})
           if (!now || now.id !== v.tab || siteOf(now.url) !== v.state.current) return retire(v)
         }
-        if (before !== stamp) return
-        post(v,{result:reply.result})
-        setTimeout(() => {
+        if (before !== stamp || !views.has(v)) return
+        v.timer = setTimeout(() => {
           if (v.expires === deadline && v.state.result) post(v)
         }, Math.max(0, Math.ceil(deadline - performance.now())))
+        post(v,{result:reply.result})
       }
     } else if (cmd.type === 'open') {
       await open(v,cmd.key)
@@ -254,16 +266,22 @@ async function act(v:View, cmd:Command) {
       post(v,{notice:cmd.type === 'grant' ? status.paused
         ? '已授权。恢复记录后请重新打开受支持的文章。'
         : '已授权。请重新打开受支持的文章，当前页面不会补录。'
-        : cmd.type === 'rebuild' ? '索引已重建。' : cmd.type === 'pause' ?
+        : cmd.type === 'rebuild' ? status.sites.some(s => s.held)
+          ? '已重建可查站点的索引。锁定的站点未处理。' : '索引已重建。'
+        : cmd.type === 'pause' ?
           cmd.paused ? '记录已暂停，已有文章仍可查询。' : '已恢复记录，暂停期间不会补录。'
         : '选定范围已从本机记录中清除。'})
     }
   } catch (error) {
     const storage = error instanceof Refused && error.message === 'storage'
+    const source = error instanceof Refused && error.message === 'source'
+    // The service discards all outstanding keys on a storage failure.
+    if (storage || source) invalidate()
     const repair = storage && (cmd.type === 'search' || cmd.type === 'rebuild')
     const clearing = cmd.type === 'forget' || cmd.type === 'revoke'
     post(v,{result:undefined,repair,error:clearing ?
       '清理尚未确认完成。请检查本机存储和连接，再从维护入口核实。' :
+      source ? '无法核实本机保存的原文或地址，已停止查找。重建索引无法修复原记录。请保留原文件。' :
       repair ? '本机索引或存储异常，暂时无法查找。请检查可用空间并重建索引。' :
       storage ? '本机存储异常，请检查可用空间并重新连接。' :
       '操作未完成，请检查配对、站点权限和当前结果，再重新尝试。'})

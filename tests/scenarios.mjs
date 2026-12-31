@@ -1,6 +1,9 @@
 // 仅供出题与验收。重放器向浏览器提供页面，不能把题号、访问标签或答案注入产品。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { rename, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { createRequire } from 'node:module'
 
 const { parse } = createRequire(new URL('../tools/quality/package.json', import.meta.url))('yaml')
@@ -9,6 +12,23 @@ assert.equal(fixture.version, 2, '换底稿后须先复核独立答案')
 const at = local => Date.parse(local + '+08:00')
 const firstDay = hour => at('2026-12-29T' + hour + ':00:00')
 const question = '上周好像看过一篇 Agent 长期记忆的文章，有张分类图'
+
+// Windows may deny replacement while the lab service has clock.txt open.
+// Retry only the atomic rename of this tick, never a visit or product request.
+export async function setClock(data, ms) {
+  const next = join(data, 'clock.next')
+  const target = join(data, 'clock.txt')
+  await writeFile(next, String(ms), {encoding:'ascii',flag:'wx'})
+  for (let i=0; ; i++) {
+    try {
+      await rename(next, target)
+      return i
+    } catch (error) {
+      if (i >= 40 || !['EPERM','EBUSY','EACCES'].includes(error.code)) throw error
+      await delay(10)
+    }
+  }
+}
 
 // 业务时钟只供测试驱动设置。会话超时仍由产品的单调时钟负责。
 export function scenario(id, { swapped = true } = {}) {

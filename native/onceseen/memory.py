@@ -7,10 +7,10 @@ import sqlite3
 import unicodedata
 from datetime import datetime, time, timedelta, tzinfo
 from pathlib import Path
-from urllib.parse import urlsplit
 
 
 _RETENTION_MS = 30 * 86_400_000
+ARTICLE = re.compile(r"https://(alpha\.test|beta\.test)/articles/[0-9]{1,16}")
 _HAN = r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]"
 _WORDS = re.compile(f"({_HAN}+)|[a-z0-9]+(?:\\+\\+|#)?")
 _QUOTES = re.compile(r'“([^”]+)”|"([^"]+)"')
@@ -66,17 +66,54 @@ def _fingerprint(title, body):
     return hashlib.sha256((title + "\0" + body).encode()).digest()
 
 
-def _paragraphs(title, body, fingerprint):
-    if not isinstance(title, str) or not isinstance(body, str) or _fingerprint(title, body) != fingerprint:
-        raise sqlite3.DatabaseError("inconsistent source version")
-    return json.loads(body)
+class InvalidSource(sqlite3.DatabaseError):
+    """An index rebuild cannot restore the evidence from this record."""
 
 
-def _add_terms(db, table, version, title, paragraphs):
+def _paragraphs(host, row):
+    address = row["url"]
+    match = isinstance(address, str) and ARTICLE.fullmatch(address)
+    title, body = row["title"], row["body"]
+    if (not match or match[1] != host or not isinstance(title, str) or not isinstance(body, str)
+            or _fingerprint(title, body) != row["fingerprint"]):
+        raise InvalidSource("inconsistent source version")
+    try:
+        parts = json.loads(body)
+    except (ValueError, RecursionError):
+        raise InvalidSource("invalid source text") from None
+    if not isinstance(parts, list) or not parts or not all(isinstance(p, str) for p in parts):
+        raise InvalidSource("invalid source paragraphs")
+    return parts
+
+
+def _terms(title, paragraphs):
     terms = set(_tokens(title))
     for paragraph in paragraphs:
         terms.update(_tokens(paragraph))
-    db.execute(f"INSERT INTO {table}(rowid, terms) VALUES (?, ?)", (version, " ".join(sorted(terms))))
+    return " ".join(sorted(terms))
+
+
+def _add_terms(db, table, version, title, paragraphs):
+    db.execute(f"INSERT INTO {table}(rowid, terms) VALUES (?, ?)", (version, _terms(title, paragraphs)))
+
+
+def _check_index(db, host, table):
+    # FTS5 checks its postings against its own copy of the terms. Updating
+    # both together can still lose a source, or give one version another's terms.
+    db.execute(f"INSERT INTO {table}({table}) VALUES('integrity-check')")
+    count = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+    rows = db.execute(f"""
+        SELECT v.url,v.title,v.body,v.fingerprint,f.terms,
+               EXISTS(SELECT 1 FROM events WHERE version=v.id) AS observed
+        FROM versions AS v LEFT JOIN {table} AS f ON f.rowid=v.id
+        WHERE v.host=?
+    """, (host,))
+    for row in rows:
+        if not row["observed"] or row["terms"] != _terms(row["title"], _paragraphs(host, row)):
+            raise sqlite3.DatabaseError("inconsistent index")
+        count -= 1
+    if count:
+        raise sqlite3.DatabaseError("unexpected index entries")
 
 
 def _create_index(db, table):
@@ -178,9 +215,10 @@ class Memory:
         return self._db.execute("SELECT 1 FROM events WHERE event=?", (event,)).fetchone() is not None
 
     def remember(self, *, event: str, url: str, at: int, title: str, paragraphs: list[str]):
-        host = urlsplit(url).hostname
-        if not host or not paragraphs or not event:
+        match = ARTICLE.fullmatch(url)
+        if not match or not paragraphs or not event:
             raise ValueError("missing required fields")
+        host = match[1]
         body = json.dumps(paragraphs, ensure_ascii=False, separators=(",", ":"))
         fingerprint = _fingerprint(title, body)
         with self._db as db:
@@ -208,19 +246,24 @@ class Memory:
         self._checked.pop(host, None)
         table = _index(host)
         self._db.execute(f"DROP TABLE IF EXISTS {table}")
-        rows = self._db.execute("SELECT id,title,body,fingerprint FROM versions WHERE host=?", (host,))
-        for i, (version, title, body, fingerprint) in enumerate(rows):
+        rows = self._db.execute("SELECT id,url,title,body,fingerprint FROM versions WHERE host=?", (host,))
+        for i, row in enumerate(rows):
             if i == 0:
                 _create_index(self._db, table)
-            _add_terms(self._db, table, version, title, _paragraphs(title, body, fingerprint))
+            _add_terms(self._db, table, row["id"], row["title"], _paragraphs(host, row))
 
-    def rebuild(self):
+    def rebuild(self, *, hosts=None):
         with self._db as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("DELETE FROM versions WHERE NOT EXISTS (SELECT 1 FROM events WHERE version=id)")
-            hosts = [row[0] for row in db.execute("SELECT DISTINCT host FROM versions")]
-            # A lost source partition must not leave its old search terms behind.
-            self._drop_orphans({_index(host) for host in hosts})
+            if hosts is None:
+                db.execute("DELETE FROM versions WHERE NOT EXISTS (SELECT 1 FROM events WHERE version=id)")
+                hosts = [row[0] for row in db.execute("SELECT DISTINCT host FROM versions")]
+                self._drop_orphans({_index(host) for host in hosts})
+            else:
+                # A browser repair covers only grants proven for this request.
+                db.executemany("""
+                    DELETE FROM versions WHERE host=? AND NOT EXISTS (SELECT 1 FROM events WHERE version=id)
+                """, [(host,) for host in hosts])
             for host in hosts:
                 self._reindex(host)
 
@@ -284,28 +327,41 @@ class Memory:
             informative = {word for word in _tokens(_PREFACE.sub("", clues)) if "的" not in word}
             if len(informative) >= 3:
                 words = informative
-        if not words:
-            return result
-        if len(words) > 128:
-            raise ValueError("query too long")
+        if not words or len(words) > 128:
+            # No MATCH will be issued. An empty answer would imply we searched.
+            return dict(result, guidance="shorten" if words else "addWords")
         # Only bounded, quoted tokens from our tokenizer enter MATCH. No query
         # strings, answers, or snippets are persisted.
         expression = " OR ".join(f'"{word}"' for word in sorted(words))
         params = dict(terms=expression, now=now, start=start, end=end, hard=period in ("week", "today"))
+        # Hold one snapshot from validation through MATCH. Cache only a
+        # successfully completed check, never the text or any search result.
+        with self._db as db:
+            db.execute("BEGIN")
+            partitions = {}
+            for host in set(hosts):
+                table = _index(host)
+                if db.execute("SELECT 1 FROM versions WHERE host=? LIMIT 1", (host,)).fetchone():
+                    partitions[host] = table
+                elif db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (table,)).fetchone():
+                    # Empty hosts normally have no FTS table. A leftover would
+                    # both retain terms and prevent the next first observation.
+                    raise sqlite3.DatabaseError("orphan index")
+            data_version = db.execute("PRAGMA data_version").fetchone()[0]
+            for host, table in partitions.items():
+                if self._checked.get(host) != data_version:
+                    _check_index(db, host, table)
+            best = self._candidates(partitions, params, words, phrases)
+        self._checked.update(dict.fromkeys(partitions, data_version))
+        winners = sorted(best.values(), key=lambda pair: pair[0], reverse=True)
+        result["cards"] = [card for _, card in winners]
+        result["ambiguous"] = len(winners) >= 2 and winners[0][0][:2] == winners[1][0][:2]
+        return result
+
+    def _candidates(self, partitions, params, words, phrases):
+        start, end = params["start"], params["end"]
         best = {}
-        data_version = self._db.execute("PRAGMA data_version").fetchone()[0]
-        for host in set(hosts):
-            if not self._db.execute("SELECT 1 FROM versions WHERE host=? LIMIT 1", (host,)).fetchone():
-                continue
-            table = _index(host)
-            # A lost row can make a working FTS table silently miss an article.
-            # Check once per authorized partition, or after another connection
-            # changes the file. Our own writes update source and FTS together.
-            if self._checked.get(host) != data_version:
-                expected = self._db.execute("SELECT count(*) FROM versions WHERE host=?", (host,)).fetchone()[0]
-                if self._db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] != expected:
-                    raise sqlite3.DatabaseError("incomplete index")
-                self._checked[host] = data_version
+        for host, table in partitions.items():
             # Repeated visits to a version share the text. Read it once, paired
             # with its best eligible observation, never the date of another version.
             rows = self._db.execute(f"""
@@ -321,7 +377,7 @@ class Memory:
                 WHERE v.host=:host
             """, {**params, "host": host})
             for row in rows:
-                paragraphs = _paragraphs(row["title"], row["body"], row["fingerprint"])
+                paragraphs = _paragraphs(host, row)
                 match = _match(words, phrases, row["title"], paragraphs)
                 if not match:
                     continue
@@ -338,7 +394,4 @@ class Memory:
                     # Retain full paragraphs only for the three leading sources.
                     if len(best) > 3:
                         del best[min(best, key=lambda source: best[source][0])]
-        winners = sorted(best.values(), key=lambda pair: pair[0], reverse=True)
-        result["cards"] = [card for _, card in winners]
-        result["ambiguous"] = len(winners) >= 2 and winners[0][0][:2] == winners[1][0][:2]
-        return result
+        return best
