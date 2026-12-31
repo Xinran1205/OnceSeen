@@ -1,6 +1,6 @@
 # AgentFlow Cloud 接入契约
 
-**同机合成联调。** [验收清单](../../openspec/changes/verify-recall-delivery/tasks.md)与[实测报告](delivery.md)分别记录已跑通的环节和证据边界。普通搜索保持独立，本试验不进入安装包。
+**本页只描述首轮同机合成联调。** [验收清单](../../openspec/changes/verify-recall-delivery/tasks.md)与[实测报告](delivery.md)保留当时版本和证据边界。试验不进入安装包。后续批次先按[应用步骤 5](../roadmap.md#怎样比较执行路径)查已有记录，不能用下方复跑命令代替只读核对。
 
 ## 哪一段值得接入
 

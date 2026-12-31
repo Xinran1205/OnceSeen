@@ -9,6 +9,6 @@
 
 ## 下一步
 
-1. 按[开发顺序](docs/roadmap.md#下一轮怎样交付)另提本机变更。先复跑 [H4、H5](docs/research/retrieval.md#同分先看正文能否减少翻页)。优先处理找对文章却只给橘猫开头、看不到第三段除冰方法的问题，再验证同文重访时如何按日期指对访问。保留现有排序，另留新题。
-2. [原清单](openspec/changes/recall-visited-article/tasks.md)仍为 7/10。按[现场条件](docs/roadmap.md#现场验收与独立试用)补干净账户、真实菜单、断网、手动锁屏恢复和独立验收，复核[后台重启后迟到的核实页面](docs/privacy.md#本机界面防护)。未验证真人收益和日常资料保护。保留[历史复跑故障](docs/development.md#复跑故障)。
-3. 只读核对相邻 AgentFlow-Cloud `1746892`。保留[首轮同机试验](docs/integrations/delivery.md)。原生深搜还未实施，缺实际后台批次损失和恢复负担，未启用[第二轮对照](docs/roadmap.md#怎样比较执行路径)。
+- **当前做本机 A。** 按[应用步骤 1.1、1.2](docs/roadmap.md#下一轮怎样交付)另提变更。先复跑 [H4、H5](docs/research/retrieval.md#同分先看正文能否减少翻页)。先让人看到第三段除冰方法，再验证同文重访时如何按日期指对访问。保留现有排序，另留新题。
+- **并行做 Windows 现场。** [原清单](openspec/changes/recall-visited-article/tasks.md)仍为 7/10。按[步骤 1.3](docs/roadmap.md#现场验收与独立试用)补干净账户、真实菜单、断网、手动锁屏恢复和独立验收，复核[后台重启后迟到的核实页面](docs/privacy.md#本机界面防护)。未验证真人收益和日常资料保护。保留[历史复跑故障](docs/development.md#复跑故障)。
+- **联调停点。** [首轮同机试验](docs/integrations/delivery.md)已完成。原生深搜还未实施，缺实际后台批次损失和恢复负担，未启用[第二轮对照](docs/roadmap.md#怎样比较执行路径)。两仓互不等待。

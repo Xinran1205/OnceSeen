@@ -8,11 +8,13 @@
 $env:OPENSPEC_TELEMETRY = '0'
 $env:Path = "$(Resolve-Path 'tools/quality/node_modules/.bin');$env:Path"
 openspec.cmd --version
-openspec.cmd status --change extend-recall-evidence
-openspec.cmd validate extend-recall-evidence --strict --no-interactive
+openspec.cmd list --specs
+openspec.cmd list --json
+openspec.cmd status --change recall-visited-article
+openspec.cmd validate recall-visited-article --strict --no-interactive
 ```
 
-[OpenSpec 2.5.0](https://github.com/Fission-AI/OpenSpec/releases/tag/v2.5.0) 由[锁文件](../tools/quality/package-lock.json)固定。上例按[交接](../HANDOFF.md#下一步)指定的变更替换名称。只核对原现场验收时选 `recall-visited-article`。官方七项技能保留生成状态，升级先在独立工作区比对 `openspec init --tools codex --scope project --language zh-CN --profile core --no-animation` 的结果，核对项目作用域、任务识别与归档。业务约束写在[项目配置](../openspec/config.yaml)。
+[OpenSpec 2.5.0](https://github.com/Fission-AI/OpenSpec/releases/tag/v2.5.0) 由[锁文件](../tools/quality/package-lock.json)固定。先核对现行规格和活动变更，再按[交接](../HANDOFF.md#下一步)选择名称。上例查原现场验收，新增行为另提变更。官方七项技能保留生成状态，升级先在独立工作区比对 `openspec init --tools codex --scope project --language zh-CN --profile core --no-animation` 的结果，核对项目作用域、任务识别与归档。业务约束写在[项目配置](../openspec/config.yaml)。
 
 ## 工作如何推进
 
@@ -63,7 +65,9 @@ npm.cmd run check --prefix reader
 
 ## 两仓怎样交接
 
-本仓保存合成复现与判分依据。核对版本和证据，先排除本机授权、输入、转换、验收与计时问题。发现平台问题只交可共享的最小复现、实际影响、预期与观察差异和复验条件。平台仓独立判断是否修改。本仓收到候选修复后，在授权范围内用原反例复验，并查 Direct 和普通查询能否独立工作。缺版本、原始记录或复验授权就保留未验证项，继续本机工作。
+两仓各自维护[路线](roadmap.md)。交接时写明仓库和步骤名称，区分原生深搜、首轮交付与有条件的后台批次。核对双方当次实际版本、未提交差异和证据来源，保留历史试验固定版本。相邻仓库缺失时继续独立工作。
+
+本仓保存合成复现与判分依据。先排除本机授权、输入、转换、验收与计时问题。发现平台问题只交可共享的最小复现、实际影响、预期与观察差异和复验条件。平台仓独立判断是否修改。本仓收到候选修复后，在授权范围内用原反例复验，并查 Direct 和普通查询能否独立工作。缺版本、原始记录或复验授权就保留未验证项，继续本机工作。
 
 ## 借鉴了平台的哪些做法
 

@@ -20,12 +20,12 @@
 
 若提示索引异常，可以在完整搜索页重建当前可查站点的索引，再主动查一次。若提示无法核实原文或地址，请保留原文件。重建不能找回损坏的原文。合成库沿用 v2，旧库没有自动迁移。详见[恢复边界](docs/privacy.md#删除怎样验收)。
 
-实测范围见[本机验证记录](docs/development.md#这轮实际验证了什么)。另有[同机交付试验](docs/integrations/delivery.md)，演练报告错引、断线和撤权。普通搜索与规划中的 [AI 深度找回](docs/product.md#找不到时再用-ai-深度找回)都不依赖平台。深搜时由用户逐轮预览和确认，云端提出补搜建议，本机控制资料与工具。
+实测范围见[本机验证记录](docs/development.md#这轮实际验证了什么)。另有[同机交付试验](docs/integrations/delivery.md)，演练报告错引、断线和撤权。普通搜索与规划中的 [AI 深度找回](docs/product.md#找不到时再用-ai-深度找回)都不经过平台。深搜时由用户逐轮预览和确认，云端提出补搜建议，本机控制资料与工具。
 
 ## 从哪里开始
 
 - **评估产品**　[谁值得装](docs/product.md) · [三种工具同题实测](docs/research/product.md#三种工具同题实测) · [怎样算找对](docs/evaluation.md)
-- **接手开发**　[当前停点](HANDOFF.md) · [协作约定](AGENTS.md) · [文档地图](docs/README.md)
+- **接手开发**　[当前停点](HANDOFF.md) · [应用开发顺序](docs/roadmap.md) · [协作约定](AGENTS.md) · [文档地图](docs/README.md)
 - **动手学习**　[一条错链如何查](learning/README.md) · [独立教材与离线网站](docs/README.md#学习入口)
 
 ## 本地检查
