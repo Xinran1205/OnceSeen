@@ -1,0 +1,179 @@
+import {sites, type State} from './client'
+
+type Grants = Record<string, string>
+export type Reply = Partial<State> & {
+  ok:boolean; revision?:number; index?:number; url?:string; ttlMs?:number
+}
+export const id = () => crypto.randomUUID().replaceAll('-', '')
+export const origin = (host:string) => 'https://' + host + '/*'
+export const permitted = (host:string) => chrome.permissions.contains({origins:[origin(host)]})
+export class Disconnected extends Error {}
+export class Refused extends Error {}
+
+// Each bridge accepts one outstanding request, without resending after a timeout or a restart.
+export class Native {
+  port?: chrome.runtime.Port
+  paired = false
+  grants: Grants = {}
+  held: Grants = {}
+  private removed: Grants = {}
+  private seq = 0
+  private fail?: () => void
+  private wait: Promise<unknown> = Promise.resolve()
+  private storage = chrome.storage.local
+  private saving: Promise<void> = Promise.resolve()
+  private ready: Promise<void>
+  private token = ''
+
+  constructor(private onLost: () => void) {
+    this.ready = this.load()
+  }
+
+  private async load() {
+    await this.storage.setAccessLevel({accessLevel:'TRUSTED_CONTEXTS'})
+    const state = await this.storage.get(['identity','grants','removed']) as {
+      identity?:string; grants?:Grants; removed?:Grants
+    }
+    this.token = state.identity || id() + id()
+    // storage.session 跨后台休眠保留，浏览器重启或扩展停用后清空。
+    // 只认同一主机、同一代次的确认，不能凭当前仍有权限恢复旧记录。
+    const {confirmedGrants} = await chrome.storage.session.get('confirmedGrants') as {
+      confirmedGrants?:Grants
+    }
+    this.removed = state.removed || {}
+    for (const host of sites) {
+      const epoch = state.grants?.[host]
+      if (!epoch || this.removed[host] === epoch) continue
+      if (confirmedGrants?.[host] === epoch) this.grants[host] = epoch
+      else this.held[host] = epoch
+    }
+    if (!state.identity) await this.storage.set({identity:this.token})
+  }
+
+  private save() {
+    const data = {grants:{...this.held,...this.grants}, removed:{...this.removed}}
+    const confirmedGrants = {...this.grants}
+    this.saving = this.saving.then(async () => {
+      // 先持久化撤销。中断时，未写入会话的新增许可仍须确认。
+      await this.storage.set(data)
+      await chrome.storage.session.set({confirmedGrants})
+    })
+    return this.saving
+  }
+
+  async authorize(host:string) {
+    await this.ready
+    if (!sites.includes(host)) throw new Refused()
+    // 先确认旧代次已封锁，避免再一次撤销覆盖尚未同步的代次。
+    if (this.removed[host]) await this.call('status')
+    if (!await permitted(host)) {
+      await this.revoke(host)
+      throw new Refused()
+    }
+    if (this.removed[host]) throw new Refused()
+    const epoch = this.grants[host] ?? this.held[host] ?? id()
+    this.grants[host] = epoch
+    delete this.held[host]
+    await this.save()
+    if (this.grants[host] !== epoch) throw new Refused()
+    return epoch
+  }
+
+  async revoke(host:string) {
+    await this.ready
+    if (!sites.includes(host)) throw new Refused()
+    const epoch = this.grants[host] ?? this.held[host]
+    if (epoch) {
+      this.removed[host] = epoch
+      delete this.grants[host]
+      delete this.held[host]
+      await this.save()
+    }
+  }
+
+  close() {
+    const port = this.port
+    this.port = undefined
+    this.paired = false
+    this.fail?.()
+    port?.disconnect()
+    this.onLost()
+  }
+
+  private exchange(data:object):Promise<Reply> {
+    const port = this.port
+    if (!port) throw new Disconnected()
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => this.close(), 15000)
+      const done = (reply?: Reply) => {
+        clearTimeout(timeout)
+        this.fail = undefined
+        port.onMessage.removeListener(done)
+        if (!reply) reject(new Disconnected())
+        else if (!reply.ok) reject(new Refused(reply.error))
+        else resolve(reply)
+      }
+      port.onMessage.addListener(done)
+      this.fail = () => done()
+      try { port.postMessage({...data, v:1, seq:this.seq++}) }
+      catch { this.close() }
+    })
+  }
+
+  private serialize(fn:()=>Promise<Reply>) {
+    const next = this.wait.then(fn)
+    this.wait = next.catch(() => undefined)
+    return next
+  }
+
+  connect() {
+    return this.serialize(async () => {
+      await this.ready
+      if (!this.port) {
+        const port = this.port = chrome.runtime.connectNative('com.onceseen.recall_lab')
+        this.seq = 0
+        port.onDisconnect.addListener(() => {
+          void chrome.runtime.lastError
+          if (port === this.port) this.close()
+        })
+        const hello = await this.exchange({op:'hello',token:this.token})
+        this.paired = !!hello.paired
+      }
+      return {ok:true, paired:this.paired}
+    })
+  }
+
+  call(op:string, args:object = {}) {
+    const expected = this.port
+    return this.serialize(async () => {
+      if (!expected || this.port !== expected) throw new Disconnected()
+      if (op === 'begin' || op === 'confirm') {
+        const reply = await this.exchange({op})
+        if (reply.paired) this.paired = true
+        return reply
+      }
+      if (!this.paired) throw new Refused()
+      const proof = {...this.grants}
+      for (const [host,epoch] of Object.entries({...this.held,...proof})) {
+        if (!await permitted(host) && (this.grants[host] ?? this.held[host]) === epoch) {
+          await this.revoke(host)
+        }
+      }
+      await this.saving
+      if (this.port !== expected) throw new Disconnected()
+      // 验权异步期间可能收到撤权，也可能确认了其他站点。只发送本次核过且仍有效的代次。
+      for (const host of Object.keys(proof)) {
+        if (this.grants[host] !== proof[host]) delete proof[host]
+      }
+      const removed = {...this.removed}
+      const reply = await this.exchange({...args, op, proof, removed})
+      if (Object.keys(removed).length) {
+        for (const host of Object.keys(removed)) {
+          if (this.removed[host] === removed[host]) delete this.removed[host]
+        }
+        await this.save()
+      }
+      return reply
+    })
+  }
+}

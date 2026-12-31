@@ -1,0 +1,507 @@
+import { useEffect, useRef, useState } from "react"
+import { flushSync } from "react-dom"
+import { createRoot } from "react-dom/client"
+import {
+  ArrowLeft, ArrowUpRight, CalendarDays, Check, CircleAlert, CircleCheck,
+  FileSearch, Globe2, History, KeyRound, Laptop, LoaderCircle, LockKeyhole,
+  Pause, Play, Plus, RotateCw, Search, Settings2, ShieldCheck, Trash2, X,
+} from "lucide-react"
+import { connect, type Card, type Command, type State } from "./client"
+import "./ui.css"
+
+type Site = State["sites"][number]
+type Answer = NonNullable<State["result"]>
+type Period = Extract<Command, { type: "search" }>["period"]
+type Confirmation = {
+  title: string
+  detail: string
+  command: Command
+}
+type Confirm = (action: Confirmation) => void
+
+function Brand() {
+  return <div className="brand">
+    <svg width="36" height="36" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+      <rect width="36" height="36" rx="11" fill="currentColor" />
+      <path d="M7 12.5c5.5-.4 9 1.6 11 4.4 2-2.8 5.5-4.8 11-4.4v12c-5.5-.4-9 1.2-11 3.2-2-2-5.5-3.6-11-3.2z" fill="#fffef6" />
+      <path d="M18 17v10" stroke="currentColor" strokeWidth="1.7" />
+      <circle cx="18" cy="9.5" r="3.4" fill="#ffbe61" />
+    </svg>
+    OnceSeen
+  </div>
+}
+
+function Illustration() {
+  return <svg className="illustration" viewBox="0 0 350 142" fill="none" aria-hidden="true">
+    <ellipse cx="183" cy="130" rx="118" ry="6" fill="#b4dcd0" opacity=".42" />
+    <circle cx="214" cy="58" r="50" fill="#ffd483" />
+    <g stroke="#196458" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 107c92-57 43-104 11-58-26 37 51 54 95-15M265 57c51-35 94 20 48 36s-36-26 23-31" stroke="#7cb6a8" strokeDasharray="4 6" />
+      <path d="M111 81 61 99l109 30 124-24-84-32z" fill="#277a6a" />
+      <path d="M77 81v16l93 26 108-21V86l-98 17z" fill="#bee6d8" />
+      <path d="M77 93c35 4 73 12 93 30 24-16 70-26 108-26M77 87l93 24 107-19" stroke="#5f9c90" />
+      <path d="M170 120Q151 93 70 88L57 63q70-1 113 42 31-38 118-43l-9 28q-85 4-109 30Z" fill="#f8fff9" />
+      <path d="M170 120Q140 84 86 76l-9-31q65 10 93 54 36-38 96-47l-6 27q-59 9-90 41Z" fill="#dfefe6" />
+      <path d="M170 120q-8-37-55-61l-3-38q49 21 58 72 18-45 68-56l-6 34q-49 11-62 49Z" fill="#fffef5" />
+      <path d="M170 93v25M117 36q30 15 41 41m-41-30q23 12 30 26m75-20q-23 9-33 24m31-15q-14 6-22 16" stroke="#83ada2" />
+      <path d="m234 81-13 11-4 28 11-9 6 6 6-37Z" fill="#ef815f" />
+      <path d="M296 17q1 12 12 13-11 1-12 13-1-12-12-13 11-1 12-13ZM79 5q1 8 8 9-7 1-8 9-1-8-8-9 7-1 8-9Z" fill="#fffdf4" />
+      <path d="m149 17 6 8m7-15 4 12m14-6-3 7" stroke="#2b7c6b" />
+    </g>
+  </svg>
+}
+
+const day = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "numeric", day: "numeric",
+})
+const clock = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+})
+const timestamp = (time: number) => day.format(time) + " " + clock.format(time)
+
+function Messages({ state }: { state: State }) {
+  const { error, notice, landing } = state
+  return <>
+    {error && <p role="alert" className="message warning"><CircleAlert />{error}</p>}
+    {notice && <p role="status" className="message"><CircleCheck />{notice}</p>}
+    {state.paired && state.connected && landing && (
+      <p role="status" data-testid="landing" data-status={landing} className={landing === "located" ? "message" : "message warning"}>
+        {landing === "located" ? <CircleCheck /> : <CircleAlert />}
+        {landing === "located" && "上次打开时，已在原页定位到当时的段落。"}
+        {landing === "changed" && "上次打开时页面已变化，未定位到原段。"}
+        {landing === "unknown" && "上次打开时未能核实原段，不能确认是否到达。"}
+      </p>
+    )}
+  </>
+}
+
+function Header({ state, settings, toggle }: {
+  state: State | null, settings: boolean, toggle: () => void,
+}) {
+  return <header><div className="wrap bar">
+    <Brand />
+    {state?.paired && state.connected && <>
+      <span className="paired"><i />本机已配对</span>
+      {state.popup
+        ? <button className="link" data-testid="launch" onClick={() => send({ type: "launch" })}>
+            完整搜索 <ArrowUpRight />
+          </button>
+        : <>
+          <button className="soft" data-testid="pause" data-paused={state.paused} disabled={state.busy}
+            onClick={() => send({ type: "pause", paused: !state.paused })}>
+            {state.paused ? <><Play />恢复记录</> : <><Pause />暂停记录</>}
+          </button>
+          <button className="plain" data-testid={settings ? "recall" : "settings"} onClick={toggle}>
+            {settings ? <><ArrowLeft />返回搜索</> : <><Settings2 />记录设置</>}
+          </button>
+        </>}
+    </>}
+  </div></header>
+}
+
+function Start({ state, pair }: { state: State | null, pair: () => void }) {
+  return <main className="welcome">
+    <Illustration />
+    {!state ? <p className="inline"><LoaderCircle className="spin" />正在连接本机…</p> : <>
+      {!state.connected ? <>
+        <h1>本机连接已断开</h1>
+        <p>记录已锁定。请确认已安装 Windows 本机程序，再从 Chrome 工具栏打开曾见。</p>
+        <Messages state={state} />
+        <p className="fine">仍可从 Windows 开始菜单中打开曾见的维护工具，清除本机记录。</p>
+      </> : !state.popup ? <>
+        <h1>等待本机验证</h1>
+        <p>连接通过验证后才能查找文章。若一直停在这里，请从 Chrome 工具栏重新打开曾见。</p>
+        <Messages state={state} />
+      </> : state.pairCode ? <>
+        <h1>核对配对码</h1>
+        <p>请在 Windows 弹窗中确认两边的数字一致。若不一致，请取消配对。</p>
+        <strong className="pair-code" aria-live="polite">{state.pairCode}</strong>
+        <Messages state={state} />
+      </> : <>
+        <h1>让曾见记住文章出处</h1>
+        <p>先将 Chrome 与这台电脑配对。你可以逐站选择要记录的文章，随时暂停或清除。</p>
+        <Messages state={state} />
+        <button className="primary" disabled={state.busy} data-testid="pair"
+          onClick={pair}><KeyRound />{state.busy ? "正在配对…" : "配对这台电脑"}</button>
+        <p className="fine inline"><LockKeyhole />配对不会自动开始记录</p>
+      </>}
+    </>}
+  </main>
+}
+
+const retention = "记录仅在 30 天内可查。若到期时本机服务离线，副本将在下次连接时清理。"
+
+function Consent() {
+  return <div className="consent">
+    <p>从下次打开开始，只记录前台显示的公开测试文章（<bdi>/articles/</bdi>）。当前页和旧历史不补录。</p>
+    <p>标题、地址、时间、段落与文字图注保存在本机，需连接本机才能查找。{retention}</p>
+    <p>清除浏览器历史或移除扩展不会删除副本。可在「记录设置」清除，撤销站点权限也会清理本站副本。</p>
+  </div>
+}
+
+function needsConfirmation(site: Site) {
+  return !site.enabled && site.held === true
+}
+
+function Grant({ site, busy, popup }: { site: Site, busy?: boolean, popup: boolean }) {
+  const held = needsConfirmation(site)
+  return <button className="primary" disabled={busy}
+    data-testid={"grant-" + site.host} aria-label={(held ? "继续使用旧记录 " : "允许记录 ") + site.host}
+    onClick={() => send({ type: "grant", host: site.host })}>
+    {held ? "继续使用旧记录" : <><Plus />{popup ? "允许记录本站" : "允许记录"}</>}
+  </button>
+}
+
+function SiteRow({ site, busy, confirm, paused }: {
+  site: Site, busy?: boolean, confirm: Confirm, paused: boolean,
+}) {
+  const held = needsConfirmation(site)
+  return <div className="site" data-testid={"site-" + site.host}
+    data-enabled={site.enabled} data-held={held} data-count={site.enabled ? site.count : undefined}>
+    <div>
+      <strong><bdi>{site.host}</bdi></strong>
+      {held ? <>
+        <span className="conflict">需确认</span>
+        <p className="fine">无法确认断开期间的站点权限是否一直有效。本站记录已锁定，你可以继续使用未过期的记录，或清除本站副本。</p>
+      </> : <div className="fine">{!site.enabled ? "未授权" : paused ? "已暂停" :
+        site.since != null ? day.format(site.since) + " 起" : "已授权"}
+        {site.enabled && site.count != null && " · " + site.count + " 条"}</div>}
+    </div>
+    {!site.enabled && <Grant site={site} busy={busy} popup={false} />}
+    {(site.enabled || held) && <button className={held ? "danger" : "plain"} disabled={busy}
+      data-testid={"revoke-" + site.host} aria-label={"忘记 " + site.host}
+      onClick={() => confirm({
+        title: "忘记 " + site.host + "？",
+        detail: "将停止记录并清除本站的本机副本。再次授权只会记录之后打开的文章。",
+        command: { type: "revoke", host: site.host },
+      })}>忘记本站</button>}
+  </div>
+}
+
+function Sources({ state, confirm }: { state: State, confirm: Confirm }) {
+  const { sites, busy } = state
+  const enabled = sites.filter(site => site.enabled)
+  return <section className="panel sources" aria-label="记录站点">
+    <h2><Globe2 />记录站点</h2>
+    <p className="fine">当前仅支持合成测试站点</p>
+    {enabled.length < sites.length && <Consent />}
+    {sites.map(site => <SiteRow key={site.host} site={site} paused={state.paused} busy={busy} confirm={confirm} />)}
+    {enabled.length === sites.length && <p className="fine footnote">
+      {retention}暂停或断开连接期间的文章不会补录。
+    </p>}
+  </section>
+}
+
+const periods: [Period, string][] = [
+  ["auto", "按线索"], ["today", "今天"], ["week", "只看上周"], ["all", "不限时间"],
+]
+
+function Evidence({ card, busy, period }: { card: Card, busy?: boolean, period: Answer["period"] }) {
+  const [used, setUsed] = useState(false)
+  return <article className="panel evidence" data-testid="card" data-url={card.url} data-at={card.at}>
+    <div className="meta">
+      <div className="source"><Globe2 /><bdi>{card.url.replace(/^https?:\/\//, "")}</bdi></div>
+      <time dateTime={new Date(card.at).toISOString()}>{timestamp(card.at)} 前台出现</time>
+    </div>
+    <h3 data-testid="title"><bdi>{card.title}</bdi></h3>
+    <blockquote data-testid="quote"><bdi>{card.quote}</bdi></blockquote>
+    <div className="card-bottom">
+      <span className="fine"><History />当时的记录
+        {period === "prefer" && <span className={card.within ? "match" : "conflict"}>
+          {card.within ? "符合上周线索" : "时间不在上周"}
+        </span>}
+      </span>
+      <button className="link" data-testid="open" disabled={busy || used}
+        onClick={() => {
+          setUsed(true)
+          send({ type: "open", key: card.key })
+        }}>{used ? "再次查找后可重开" : <>打开原页<ArrowUpRight /></>}</button>
+    </div>
+  </article>
+}
+
+function Empty({ title, text, kind }: { title: string, text: string, kind?: string }) {
+  return <div className="empty" data-testid={kind} role="status">
+    <div className="emblem"><FileSearch /></div>
+    <h2>{title}</h2>
+    <p>{text}</p>
+  </div>
+}
+
+function Matches({ answer, state, reset }: { answer: Answer, state: State, reset: () => void }) {
+  const { cards, period, start, end, ambiguous, uncovered } = answer
+  const week = period === "week" || period === "prefer"
+  const available = state.sites.filter(site => site.enabled && (!state.popup || site.host === state.current))
+  const noRecords = available.length > 0 && available.every(site => site.count === 0)
+  if (cards.some(card => !available.some(site =>
+      card.url.startsWith("https://" + site.host + "/articles/")))) {
+    return <p role="alert" className="message warning">无法核实查询范围，请重新打开曾见。</p>
+  }
+  return <>
+    <div className="summary" role="status">
+      {start != null && end != null && <>
+        <CalendarDays />
+        {period === "prefer" ? "优先上周" : week ? "只看上周" : "查找时段"}
+        <span>{day.format(start)}{day.format(start) !== day.format(end - 1) && " – " + day.format(end - 1)}</span>
+      </>}
+      {start == null && <span>在有效记录中查找</span>}
+      {period !== "all" && <button className="link" data-testid="remove-period"
+        disabled={state.busy} onClick={reset}><X />去掉时间</button>}
+    </div>
+    {!cards.length ? <Empty kind={uncovered ? "uncovered" : "no-match"}
+      title={uncovered ? (week ? "上周还没开始记录" : "这段时间没有可查记录") : "已查找，没有匹配的文章"}
+      text={uncovered ? "可以去掉时间限制，查找已有记录。" :
+        noRecords ? "当前范围内还没有记录。曾见只记录首次授权后在前台新打开的文章，请重新打开受支持的文章。" :
+        "试试标题中的词或文中原句。未记录的页面无法查找。"}
+    /> : <>
+      {ambiguous && <p className="message"><CircleAlert />有多篇文章符合线索，你还记得是哪个站点吗？</p>}
+      {uncovered && <p className="message warning">部分时段没有可查记录，以下仅展示可用的来源。</p>}
+      <p className="result-hint">只核对了文字，未保存图片。打开原页会访问原网站。</p>
+      {cards.slice(0, 3).map(card => <Evidence key={card.key} card={card} busy={state.busy} period={period} />)}
+    </>}
+  </>
+}
+
+function Finder({ state, confirm }: { state: State, confirm?: Confirm }) {
+  const { popup, busy, result } = state
+  const input = useRef<HTMLInputElement>(null)
+  const [query, setQuery] = useState("")
+  const [period, setPeriod] = useState<Period>("auto")
+  const [submitted, setSubmitted] = useState(false)
+  const enabled = state.sites.some(s => s.enabled && (!popup || s.host === state.current))
+  const held = !popup && state.sites.some(needsConfirmation)
+  const ready = enabled && !busy && !!query.trim()
+  const active = enabled && submitted && !state.error && result?.query === query.trim()
+    && (period === "auto" || period === result.period)
+
+  function find(next: Period) {
+    if (!ready) return
+    setSubmitted(true)
+    send({ type: "search", query: query.trim(), period: next })
+  }
+
+  function selectPeriod(next: Period) {
+    setPeriod(next)
+    if (active) find(next)
+    else input.current?.focus()
+  }
+
+  return <>
+    <div className="masthead">
+      <div className="wrap">
+        {!popup && <div className="hero">
+          <div>
+            <h1>想找回哪篇文章？</h1>
+            <p>写下还记得的词句，也可以加上大致时间。</p>
+          </div>
+          <Illustration />
+        </div>}
+        <form role="search" className="search-bar" autoComplete="off"
+          onSubmit={event => { event.preventDefault(); find(period) }}>
+          <Search />
+          <input ref={input} data-testid="query" aria-label={popup ? "搜索本站文章" : "搜索已授权站点的文章"}
+            placeholder={!enabled ? "请先选择要记录的站点" : popup ? "查找本站的标题、原句…" : "输入标题、原句或记得的关键词…"}
+            value={query} maxLength={160} autoComplete="off" spellCheck={false} autoCorrect="off"
+            autoCapitalize="off" disabled={!enabled} onChange={event => {
+              setSubmitted(false)
+              setQuery(event.target.value)
+            }} />
+          {query && <button type="button" className="icon" data-testid="clear" aria-label="清空线索" onClick={() => {
+            setSubmitted(false)
+            setQuery("")
+            setPeriod("auto")
+            input.current?.focus()
+          }}><X /></button>}
+          <button className="primary" data-testid="search" disabled={!ready}>
+            {busy && <LoaderCircle className="spin" />}查找
+          </button>
+        </form>
+      </div>
+    </div>
+    <div className="wrap">
+      <div className="toolbar">
+        <div className="periods" role="group" aria-label="查找时段">
+          {periods.map(([value, label]) =>
+            <button key={value} className="plain" data-testid={"period-" + value}
+              disabled={!enabled || busy} aria-pressed={period === value}
+              onClick={() => selectPeriod(value)}>{label}</button>)}
+        </div>
+        {!popup && <span className="fine inline"><ShieldCheck />仅在本机查找</span>}
+      </div>
+      <div className="columns">
+        <section className="results" aria-label="查找结果" aria-busy={busy}
+          data-testid="results" data-period={active ? result.period : undefined}>
+          <Messages state={state} />
+          {held && enabled && <p role="status" className="message warning"><LockKeyhole />仅查找已授权的站点。需确认的站点暂不参与查找。</p>}
+          {state.paused && <p className="message warning"><Pause />已暂停记录。打开原页仅临时核对位置，不新增记录或延长保存时间。</p>}
+          {active ? <Matches answer={result} state={state} reset={() => selectPeriod("all")} />
+            : !popup && !state.error && !busy && (
+              enabled ? <Empty title="可查找已授权站点的记录" text="用文中的一两个关键词开始查找。按线索搜索时，“上周”会优先显示上周出现的文章。" />
+              : held ? <Empty title="旧记录已锁定" text="请在「记录站点」中选择继续使用旧记录或忘记本站。" />
+              : <Empty title="先选择要记录的站点" text="允许记录后，重新打开一篇受支持的文章。等弹窗提示已记录，就能在这里查找。" />
+            )}
+        </section>
+        {!popup && confirm && <Sources state={state} confirm={confirm} />}
+      </div>
+    </div>
+  </>
+}
+
+function Settings({ state, confirm }: { state: State, confirm: Confirm }) {
+  const [from, setFrom] = useState("")
+  const [to, setTo] = useState("")
+  return <div className="wrap settings">
+    <h1>记录设置</h1>
+    <p>浏览器历史与曾见的本机副本独立保存。清除副本不会修改源站或浏览器历史。</p>
+    <Messages state={state} />
+    <div className="columns">
+      <section className="panel controls">
+        <h2><Trash2 />清除本机记录</h2>
+        <p>按本地日期选择时段，包含开始日和结束日。清除后，站点授权和暂停状态保持不变。</p>
+        <form onSubmit={event => {
+          event.preventDefault()
+          const start = new Date(from + "T00:00:00")
+          const end = new Date(to + "T00:00:00")
+          end.setDate(end.getDate() + 1)
+          if (!(start < end)) return
+          confirm({
+            title: "清除这段时间的记录？",
+            detail: "将清除所有站点从 " + from + " 到 " + to + " 的本机记录。此操作无法撤销。",
+            command: { type: "forget", start: +start, end: +end },
+          })
+        }}>
+          <label>开始日期<input type="date" required value={from} max={to}
+            data-testid="from" onChange={e => setFrom(e.target.value)} /></label>
+          <label>结束日期<input type="date" required value={to} min={from}
+            data-testid="to" onChange={e => setTo(e.target.value)} /></label>
+          <button className="soft" data-testid="forget-range" disabled={!from || !to || state.busy}>清除所选时段</button>
+        </form>
+        <div className="row">
+          <div><h3>清空本机记录</h3><p>所有站点的记录都将删除，无法恢复。</p></div>
+          <button className="danger" data-testid="forget-all" disabled={state.busy} onClick={() => confirm({
+            title: "全部清除？",
+            detail: "将清除所有站点的本机记录，无法撤销。站点授权和暂停状态保持不变。",
+            command: { type: "forget" },
+          })}>全部清除</button>
+        </div>
+        <div className="row">
+          <div><h3>修复查找功能</h3><p>若无法查询，可用仍然有效的记录重建索引。</p></div>
+          <button className="soft" data-testid="rebuild" disabled={state.busy}
+            onClick={() => send({ type: "rebuild" })}><RotateCw />重建索引</button>
+        </div>
+      </section>
+      <Sources state={state} confirm={confirm} />
+    </div>
+    <p className="fine inline"><Laptop />连接断开时，仍可从 Windows 开始菜单的本机维护工具清除记录。</p>
+  </div>
+}
+
+function ConfirmationDialog({ action, dismiss }: { action: Confirmation, dismiss: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => { dialog.current?.showModal() }, [])
+  return <dialog ref={dialog} aria-labelledby="confirm-title" aria-describedby="confirm-detail" onCancel={dismiss}>
+    <h2 id="confirm-title">{action.title}</h2>
+    <p id="confirm-detail">{action.detail}</p>
+    <div className="actions">
+      <button className="soft" data-testid="cancel" onClick={dismiss}>取消</button>
+      <button className="danger" data-testid="confirm" onClick={() => {
+        dismiss()
+        send(action.command)
+      }}>确认清除</button>
+    </div>
+  </dialog>
+}
+
+function Popup({ state }: { state: State }) {
+  const site = state.sites.find(s => s.host === state.current)
+  if (!site) return <main className="welcome">
+    <Illustration />
+    <h1>当前页面不在记录范围</h1>
+    <p>曾见只支持指定的公开测试文章。打开完整搜索，可以选择站点或查找之前的记录。</p>
+    <Messages state={state} />
+  </main>
+  return <main className="site-popup">
+    <h1><Globe2 /><bdi>{site.host}</bdi></h1>
+    {needsConfirmation(site) ? <p className="message warning" role="status"><LockKeyhole />
+      本站需确认，请打开「完整搜索」处理旧记录。
+    </p> : !site.enabled ? <>
+      <p className="fine">尚未授权 · 只支持公开测试文章</p>
+      <Messages state={state} />
+      <Consent />
+      <Grant site={site} busy={state.busy} popup />
+    </> : <>
+      <p className="capture">
+        {state.saved ? <><Check />已记录，可搜标题或原句</> :
+          state.paused ? "记录已暂停" : "本站已授权。下次在前台打开受支持的文章后才能确认记录。"}
+      </p>
+      <Finder state={state} />
+    </>}
+  </main>
+}
+
+function Workspace({ state, settings }: { state: State, settings: boolean }) {
+  const [action, confirm] = useState<Confirmation>()
+  if (state.popup) return <Popup state={state} />
+  return <main>
+    {settings ? <Settings state={state} confirm={confirm} /> : <Finder state={state} confirm={confirm} />}
+    {action && <ConfirmationDialog action={action} dismiss={() => confirm(undefined)} />}
+  </main>
+}
+
+function App({ state }: { state: State | null }) {
+  const [settings, setSettings] = useState(false)
+  const [requestedPair, setRequestedPair] = useState(false)
+  if (requestedPair && state?.popup && state.connected && state.paired && !state.current) {
+    return <>
+      <header><div className="wrap bar"><Brand /></div></header>
+      <main className="welcome">
+        <Illustration />
+        <h1>已与本机配对</h1>
+        <p>接下来，在完整搜索页选择允许记录的站点。打开文章前，你可以先了解保存和清除方式。</p>
+        <Messages state={state} />
+        <button className="primary" data-testid="launch" disabled={state.busy}
+          onClick={() => send({ type: "launch" })}>打开完整搜索<ArrowUpRight /></button>
+      </main>
+    </>
+  }
+  // Keep the chosen view, but discard queries, cards and pending confirmations on a new grant.
+  const scope = state?.sites.map(s => s.host + "/" + (s.enabled ? s.since : needsConfirmation(s) ? "held" : "off")).join(";")
+  return <>
+    <Header state={state} settings={settings} toggle={() => {
+      setSettings(!settings)
+      window.scrollTo(0, 0)
+    }} />
+    {state?.paired && state.connected
+      ? <Workspace key={scope} state={state} settings={settings} />
+      : <Start state={state} pair={() => {
+          setRequestedPair(true)
+          send({ type: "pair" })
+        }} />}
+  </>
+}
+
+const root = createRoot(document.getElementById("root")!)
+const popup = location.pathname.endsWith("/popup.html")
+document.body.classList.toggle("popup", popup)
+root.render(<App state={null} />)
+let retired = false
+const bridge = connect(state => {
+  if (retired) return
+  if (state.popup !== popup) return leave()
+  flushSync(() => root.render(<App state={state} />))
+})
+function send(command: Command) {
+  if (!retired) bridge.send(command)
+}
+
+// A restored document must never reconstruct a previous query or reuse a live channel.
+function leave() {
+  if (retired) return
+  retired = true
+  flushSync(() => root.render(<main className="welcome">
+    <Brand /><h1>此页面已锁定</h1><p>请从 Chrome 工具栏重新打开曾见。</p>
+  </main>))
+  bridge.close()
+}
+window.addEventListener("pagehide", leave)
+document.addEventListener("freeze", leave)

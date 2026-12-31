@@ -1,0 +1,399 @@
+import {sites, type Command, type State} from './client'
+import {id, Native, origin, permitted, Refused} from './native'
+
+type View = {port:chrome.runtime.Port; key:string; popup:boolean; tab?:number; state:State; bound:boolean; expires?:number}
+type Pending = {key:string; url:string; host:string; tab:number; stamp:number; doc?:string}
+const article = /^https:\/\/(alpha\.test|beta\.test)\/articles\/[0-9]{1,16}$/
+const siteOf = (url?:string) => /^https:\/\/(alpha\.test|beta\.test)\//.exec(url || '')?.[1]
+const views = new Set<View>()
+const launched = new Map<number,number>()
+const tracked = new Map<number,string>()
+const saved = new Map<number,string>()
+let pending: Pending | undefined
+let landing: {host:string; value: State['landing']} | undefined
+let status: Pick<State,'paused'|'sites'> = {paused:false,sites:[]}
+let revision = -1
+let stamp = 0
+let locked = true
+let idleEvent = false
+const initialState = chrome.idle.queryState(60).then(state => {
+  if (!idleEvent) locked = state === 'locked'
+})
+const delay = (ms:number) => new Promise(resolve => setTimeout(resolve,ms))
+
+function invalidate() {
+  stamp++
+  pending = undefined
+  landing = undefined
+  saved.clear()
+  for (const [tab, documentId] of tracked) {
+    void chrome.tabs.sendMessage(tab,{type:'reset'},{documentId}).catch(() => {})
+  }
+  tracked.clear()
+  for (const v of views) {
+    v.state.result = undefined
+    v.state.landing = undefined
+    v.state.saved = false
+    post(v)
+  }
+}
+
+const link = new Native(() => {
+  status = {paused:false,sites:[]}
+  revision = -1
+  invalidate()
+  for (const v of views) {
+    v.bound = false
+    v.state = {popup:v.popup,connected:false,paired:false,paused:false,sites:[]}
+    post(v)
+    if (!v.popup || locked) retire(v)
+  }
+})
+
+function retire(v:View) {
+  if (!views.delete(v)) return
+  if (v.bound && link.paired) void link.call('release',{view:v.key}).catch(() => {})
+  v.port.disconnect()
+}
+
+function post(v:View, update:Partial<State> = {}) {
+  if (!views.has(v)) return
+  const current = v.state.current
+  const valid = link.port && link.paired && v.bound && !locked
+  v.state = {...v.state,...update, connected:!!link.port, paired:!!valid,
+    paused:valid && status.paused || false,
+    sites:valid ? status.sites.filter(s => !v.popup || s.host === current) : [],
+    saved:valid && !!v.tab && saved.has(v.tab),
+    landing:valid && (!v.popup || landing?.host === current) ? landing?.value : undefined,
+  }
+  if (!valid || (v.expires ?? 0) <= performance.now()) v.state.result = undefined
+  try { v.port.postMessage(v.state) } catch { views.delete(v) }
+}
+
+function notifyLanding(item:Pending, value: State['landing']) {
+  if (pending !== item || stamp !== item.stamp) return
+  pending = undefined
+  landing = {host:item.host,value}
+  for (const v of views) post(v)
+}
+
+async function sync() {
+  const reply = await link.call('status')
+  if (reply.revision === undefined || !reply.sites || !link.paired) throw new Refused()
+  if (reply.revision < revision) return
+  const changed = reply.revision !== revision ||
+    reply.sites.some(site => status.sites.some(old => old.host === site.host &&
+      (old.enabled !== site.enabled || (old.count ?? 0) > (site.count ?? 0))))
+  status = {sites:reply.sites.map(s => ({...s,held:!!link.held[s.host]})), paused:!!reply.paused}
+  revision = reply.revision
+  if (changed) invalidate()
+  for (const v of views) post(v)
+}
+
+async function scripts() {
+  const registered = await chrome.scripting.getRegisteredContentScripts()
+  for (const host of sites) {
+    const name = 'observe-' + host.split('.')[0]
+    const enabled = status.sites.some(s => s.enabled && s.host === host) && await permitted(host)
+    if (registered.some(s => s.id === name)) {
+      if (!enabled) await chrome.scripting.unregisterContentScripts({ids:[name]})
+    } else if (enabled) {
+      await chrome.scripting.registerContentScripts([{
+        id:name, matches:['https://' + host + '/articles/*'], js:['content.js'],
+        allFrames:false, runAt:'document_start', persistAcrossSessions:true,
+      }])
+    }
+  }
+}
+
+async function bind(v:View) {
+  if (!views.has(v) || v.bound || !link.paired) return
+  await link.call('bind',{view:v.key,scope:v.popup ? v.state.current || '' : '*'})
+  if (!views.has(v)) {
+    await link.call('release',{view:v.key})
+    return
+  }
+  v.bound = true
+  post(v)
+}
+
+async function start(v:View) {
+  await initialState
+  if (locked || !views.has(v)) throw new Refused()
+  if (v.popup && !v.bound) {
+    const [current] = await chrome.tabs.query({active:true,lastFocusedWindow:true})
+    v.tab = current?.id
+    v.state.current = siteOf(current?.url)
+  }
+  await link.connect()
+  if (link.paired) {
+    await sync()
+    await bind(v)
+    await scripts()
+  }
+  post(v)
+}
+
+// Open an empty tab first so the first target navigation can be bound to its actual tab ID.
+async function blankTab() {
+  const path = chrome.runtime.getURL('opening.html')
+  const tab = await chrome.tabs.create({url:path,active:true})
+  if (!tab.id) throw new Refused()
+  for (let i=0;i<80;i++) {
+    const now = await chrome.tabs.get(tab.id)
+    if (now.status === 'complete' && now.active && now.url === path) return tab.id
+    await delay(25)
+  }
+  throw new Refused()
+}
+
+async function open(v:View,key:string) {
+  const selected = v.state.result?.cards.find(c => c.key === key)
+  if (!selected || (v.expires ?? 0) <= performance.now()) throw new Refused()
+  const before = stamp
+  const reply = await link.call('open',{key,view:v.key})
+  const target = reply.url
+  const host = siteOf(target)
+  if (!target || !host || selected.url !== target || !article.test(target)) throw new Refused()
+  const tab = await blankTab()
+  if (!await permitted(host) || before !== stamp || !link.paired) throw new Refused()
+  landing = undefined
+  const item = pending = {key,url:target,host,tab,stamp}
+  setTimeout(() => notifyLanding(item,'unknown'), 14000)
+  await chrome.tabs.update(tab,{url:target})
+}
+
+async function act(v:View, cmd:Command) {
+  if (v.state.busy || locked) return
+  if (cmd.type === 'search' || cmd.type === 'forget' || cmd.type === 'revoke') {
+    v.state.result = undefined
+    landing = undefined
+  }
+  post(v,{busy:true,notice:undefined,error:undefined})
+  const view = v.key
+  try {
+    if (cmd.type === 'refresh' && v.popup) return await start(v)
+    if (cmd.type === 'pair' && v.popup && !link.paired) {
+      let reply = await link.call('begin')
+      while (reply.pairCode && views.has(v)) {
+        post(v,{pairCode:reply.pairCode})
+        await delay(400)
+        reply = await link.call('confirm')
+      }
+      await start(v)
+      return
+    }
+    if (!v.bound || !link.paired) throw new Refused()
+    if (cmd.type === 'launch' && v.popup) {
+      const tab = await blankTab()
+      launched.set(tab,performance.now()+5000)
+      await chrome.tabs.update(tab,{url:chrome.runtime.getURL('recall.html')})
+      return
+    }
+    if (v.popup) {
+      const [current] = await chrome.tabs.query({active:true,lastFocusedWindow:true})
+      if (!current || current.id !== v.tab || !v.state.current ||
+          siteOf(current.url) !== v.state.current) throw new Refused()
+    }
+    if (cmd.type === 'search') {
+      const before = stamp
+      const started = performance.now()
+      const reply = await link.call('search',{view,query:cmd.query,period:cmd.period})
+      if (before === stamp && link.paired && views.has(v) && reply.ttlMs) {
+        const deadline = v.expires = started + reply.ttlMs
+        if (v.popup) {
+          const [now] = await chrome.tabs.query({active:true,lastFocusedWindow:true})
+          if (!now || now.id !== v.tab || siteOf(now.url) !== v.state.current) return retire(v)
+        }
+        if (before !== stamp) return
+        post(v,{result:reply.result})
+        setTimeout(() => {
+          if (v.expires === deadline && v.state.result) {
+            post(v,{result:undefined,notice:'结果已过期，请重新查找。'})
+          }
+        },reply.ttlMs)
+      }
+    } else if (cmd.type === 'open') {
+      await open(v,cmd.key)
+    } else {
+      if (cmd.type === 'grant') {
+        if (v.popup && (cmd.host !== v.state.current || link.held[cmd.host])) throw new Refused()
+        const epoch = await link.authorize(cmd.host)
+        await link.call('grant',{view,host:cmd.host,epoch})
+      } else if (v.popup) throw new Refused()
+      else if (cmd.type === 'revoke' && sites.includes(cmd.host)) {
+        invalidate()
+        await link.revoke(cmd.host)
+        await sync()
+        await chrome.permissions.remove({origins:[origin(cmd.host)]})
+      } else if (cmd.type === 'forget') {
+        invalidate()
+        await link.call('forget',{view,host:cmd.host,start:cmd.start,end:cmd.end,
+          all:cmd.start === undefined && cmd.end === undefined && cmd.host === undefined})
+      } else if (cmd.type === 'pause') {
+        await link.call('pause',{view,paused:cmd.paused})
+      } else if (cmd.type === 'rebuild') {
+        await link.call('rebuild',{view})
+      } else throw new Refused()
+      await sync()
+      await scripts()
+      post(v,{notice:cmd.type === 'grant' ? '已授权。请重新打开受支持的文章，当前页面不会补录。'
+        : cmd.type === 'rebuild' ? '索引已重建。' : cmd.type === 'pause' ?
+          cmd.paused ? '记录已暂停，已有文章仍可查询。' : '已恢复记录，暂停期间不会补录。'
+        : '选定范围已从本机记录中清除。'})
+    }
+  } catch (error) {
+    post(v,{result:undefined,error:error instanceof Refused && error.message === 'storage' ?
+      '本机存储或索引异常。请检查可用空间并重建索引。' :
+      '操作未完成，请检查配对、站点权限和当前结果，再重新尝试。'})
+  } finally {
+    post(v,{busy:false,pairCode:undefined})
+  }
+}
+
+chrome.runtime.onConnect.addListener(port => {
+  const sender = port.sender
+  const popup = sender?.url === chrome.runtime.getURL('popup.html')
+  const tab = sender?.tab?.id
+  // Chrome omits documentId and frameId for toolbar popups. Check the live
+  // extension context as well as the exact origin before accepting any command.
+  const toolbar = popup && !sender?.tab && sender?.origin === chrome.runtime.getURL('').slice(0,-1)
+  if (port.name !== 'ui' || !sender || (!sender.documentId && !toolbar) || sender.id !== chrome.runtime.id ||
+      sender.tab?.incognito || (sender.frameId ?? 0) !== 0 || (!popup && (
+        sender.url !== chrome.runtime.getURL('recall.html') || !tab ||
+        (launched.get(tab) ?? 0) < performance.now()))) {
+    port.disconnect()
+    return
+  }
+  if (tab) launched.delete(tab)
+  const v:View = {port,key:id(),popup,bound:false,state:{
+    popup,connected:false,paired:false,paused:false,sites:[],
+  }}
+  views.add(v)
+  port.onDisconnect.addListener(() => retire(v))
+  let verified = !toolbar
+  port.onMessage.addListener((cmd:Command) => {
+    if (!verified || !views.has(v)) return
+    if (cmd.type === 'pair' && popup && !sender.tab && !link.paired) {
+      // A real toolbar popup closes when the Windows consent dialog takes focus.
+      void chrome.tabs.create({url:chrome.runtime.getURL('popup.html')})
+    } else void act(v,cmd)
+  })
+  async function startVerified() {
+    if (toolbar) {
+      const matches = await chrome.runtime.getContexts({
+        contextTypes:[chrome.runtime.ContextType.POPUP], incognito:false,
+        documentUrls:[chrome.runtime.getURL('popup.html')], frameIds:[0]
+      })
+      if (matches.length !== 1) return retire(v)
+      verified = true
+    }
+    await start(v)
+  }
+  void startVerified().catch(() => post(v,{error:'本机程序尚未连接。'}))
+})
+
+async function foreground(tab:number,url:string,host:string) {
+  const current = await chrome.tabs.get(tab)
+  return current.active && !current.incognito && current.url === url &&
+    (await chrome.windows.get(current.windowId)).focused && await permitted(host)
+}
+
+async function arrive(sender:chrome.runtime.MessageSender) {
+  const tab = sender.tab?.id
+  const url = sender.url
+  const documentId = sender.documentId
+  const host = url && article.exec(url)?.[1]
+  if (!tab || !documentId || !host || !url || sender.id !== chrome.runtime.id ||
+      sender.tab?.incognito || sender.frameId !== 0 ||
+      sender.documentLifecycle !== 'active' || locked) return
+  if (!link.port || !link.paired) return
+  const item = pending?.tab === tab ? pending : undefined
+  if (item && (item.url !== url || item.doc)) return notifyLanding(item,'unknown')
+  if (item) item.doc = documentId
+  const before = stamp
+  const version = revision
+  if (status.paused && !item || !status.sites.some(s => s.host === host && s.enabled)) return
+  const valid = async () => await foreground(tab,url,host) && before === stamp &&
+    link.paired && (!item || pending === item)
+  if (!await valid()) return
+  tracked.set(tab,documentId)
+  const target = {documentId}
+  const page = await chrome.tabs.sendMessage(tab,{type:'observe'},target)
+  if (!page || !await valid() || tracked.get(tab) !== documentId) {
+    if (item) notifyLanding(item,'unknown')
+    return
+  }
+  const args = {url,title:page.title,paragraphs:page.paragraphs}
+  if (item) {
+    const answer = await link.call('verify',{...args,key:item.key})
+    if (!await valid()) return
+    let value = answer.landing
+    if (value === 'located') {
+      const done = await chrome.tabs.sendMessage(tab,{type:'locate',index:answer.index},target)
+      if (!done || !await valid()) value = 'unknown'
+    }
+    notifyLanding(item,value || 'unknown')
+  } else {
+    await link.call('observe',{...args,event:documentId.replaceAll('-','').toLowerCase(),revision:version})
+    if (before !== stamp || tracked.get(tab) !== documentId) return
+    saved.set(tab,documentId)
+    await sync()
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg,sender,reply) => {
+  if (msg?.type !== 'arrival') return
+  reply(true)
+  void arrive(sender).catch(() => {
+    if (pending && pending.tab === sender.tab?.id) notifyLanding(pending,'unknown')
+  })
+})
+
+chrome.tabs.onUpdated.addListener((tab,change) => {
+  if (change.status !== 'loading') return
+  saved.delete(tab)
+  tracked.delete(tab)
+  for (const v of views) if (v.popup && v.tab === tab && v.state.current) retire(v)
+  if (pending?.tab === tab && (pending.doc || change.url && change.url !== pending.url &&
+      change.url !== 'about:blank')) notifyLanding(pending,'unknown')
+})
+chrome.tabs.onRemoved.addListener(tab => {
+  tracked.delete(tab)
+  saved.delete(tab)
+  launched.delete(tab)
+  if (pending?.tab === tab) notifyLanding(pending,'unknown')
+})
+
+chrome.permissions.onRemoved.addListener(change => {
+  for (const host of sites) {
+    if (!change.origins?.includes(origin(host))) continue
+    invalidate()
+    void link.revoke(host).then(async () => {
+      if (link.paired) await sync()
+      await scripts()
+    }).catch(() => link.close())
+  }
+})
+chrome.idle.onStateChanged.addListener(state => {
+  idleEvent = true
+  locked = state === 'locked'
+  if (locked) link.close()
+  else if (!link.port) void boot().catch(() => link.close())
+})
+
+async function boot() {
+  await initialState
+  if (locked) return
+  const {grants,removed} = await chrome.storage.local.get(['grants','removed'])
+  if (!Object.keys(grants || {}).length && !Object.keys(removed || {}).length) return
+  await link.connect()
+  if (link.paired) {
+    await sync()
+    await scripts()
+  }
+}
+void boot().catch(() => link.close())
+setInterval(() => {
+  if (link.paired && (views.size || pending)) void sync().catch(() => link.close())
+}, 5000)

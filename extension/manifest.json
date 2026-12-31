@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "OnceSeen · 曾见",
+  "version": "0.1.0",
+  "description": "在两个合成测试站点上，凭时间和原句找回曾经访问的文章。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsuf+3/ZqEjBPMpsvFQJ8Ybo1OK4XIXgxvckNNvfBx/bsz9JpA8fOX5XX09JjwddgDCy5V0zjbrn1/Vkx6WamKPuw5OSJfWkg6bcLExPDMlENm4ClPoIujmV3yRQhSznBBTR/pWsWjZfp8LSfFTgvuIhQzb3Mf6vIyUlJSxoe8CFEpXfvd1kyC2M094fLolDzu+F6P2pVKLkYycX87mF3hk1QuklzRxefw0FsUzClg7ZIb9gr0BNCAwxNz1rsplA5IjEZ1xfe800cx+NwwismdISkTMK1u8+bne59zgQXXJFWkoLdThFnVHROktHRf7eApmwINcnRUYQO03qikclXOwIDAQAB",
+  "minimum_chrome_version": "120",
+  "incognito": "not_allowed",
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "scripting",
+    "activeTab",
+    "idle"
+  ],
+  "optional_host_permissions": [
+    "https://alpha.test/*",
+    "https://beta.test/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "曾见 · 查找本站"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+  }
+}
