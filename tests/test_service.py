@@ -1,6 +1,9 @@
 """Synthetic requests at the serialized service boundary, without Chrome or IPC."""
 
+import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -241,6 +244,180 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.search()["cards"], [])
         self.assertEqual(self.browser.send("rebuild", view=FULL), OK)
         self.assertEqual(self.search()["cards"], [])
+
+    def test_storage_retries_consume_sequence_but_never_restore_a_ticket(self):
+        self.pair()
+        self.grant(BETA, "d" * 32)
+        self.assertEqual(self.observe(), OK)
+        self.assertEqual(self.observe(2, OTHER), OK)
+        opening = self.open_first(POPUP)
+        key = self.search()["cards"][0]["key"]
+        # A real read-only write failure, not a mocked successful deletion.
+        self.svc.memory._db.execute("PRAGMA query_only=ON")
+        self.assertEqual(self.browser.send("forget", view=FULL, host=ALPHA), STORAGE)
+        self.assertEqual(self.browser.send("open", view=FULL, key=key), STORAGE)
+        self.assertEqual(self.browser.send("status"), STORAGE)
+        self.svc.memory._db.execute("PRAGMA query_only=OFF")
+        self.assertTrue(self.browser.send("status")["ok"])
+        self.assertEqual(self.browser.send("open", view=FULL, key=key), DENIED)
+        self.assertEqual(self.browser.send("verify", key=opening, **PAGE), DENIED)
+        self.assertEqual(self.search()["cards"], [])
+        self.assertEqual(self.search("灰鹭五八")["cards"][0]["url"], OTHER["url"])
+
+    def test_failed_access_write_blocks_a_new_connection_until_recovery(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        self.svc.db.execute("PRAGMA query_only=ON")
+        self.assertEqual(self.browser.send("forget", view=FULL, all=True), STORAGE)
+        self.assertEqual(self.svc.memory.count(ALPHA), 1)
+        self.assertEqual(Browser(self.svc, channel="second").hello, STORAGE)
+        self.svc.db.execute("PRAGMA query_only=OFF")
+        self.assertEqual(self.search()["cards"], [])
+        self.restart()
+        self.assertEqual(self.search()["cards"], [])
+
+    def test_lost_completion_retries_the_receipt_without_a_second_article_deletion(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        # Reject only the final access write, after articles and FTS committed.
+        self.svc.db.execute("""
+            CREATE TEMP TRIGGER stop_completion BEFORE INSERT ON settings
+            WHEN json_extract(NEW.data, '$.wipe') IS NULL
+            BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END
+        """)
+        self.assertEqual(self.browser.send("forget", view=FULL, host=ALPHA), STORAGE)
+        self.assertEqual(self.svc.memory.count(ALPHA), 0)
+        self.assertEqual(self.browser.send("status"), STORAGE)
+        self.svc.db.execute("DROP TRIGGER stop_completion")
+        with patch.object(self.svc.memory, "forget", side_effect=AssertionError("duplicate wipe")):
+            self.assertEqual(self.search()["cards"], [])
+        self.assertEqual(self.observe(2), OK)
+        self.restart()
+        self.assertEqual(len(self.search()["cards"]), 1)
+
+    def test_failed_rebuild_disallows_previous_cards_and_pending_navigation(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        opening = self.open_first(POPUP)
+        key = self.search()["cards"][0]["key"]
+        self.svc.memory._db.execute("PRAGMA query_only=ON")
+        self.assertEqual(self.browser.send("rebuild", view=FULL), STORAGE)
+        self.svc.memory._db.execute("PRAGMA query_only=OFF")
+        self.assertEqual(self.browser.send("open", view=FULL, key=key), DENIED)
+        self.assertEqual(self.browser.send("verify", key=opening, **PAGE), DENIED)
+        self.assertEqual(self.browser.send("rebuild", view=FULL), OK)
+        self.assertEqual(self.search()["cards"][0]["url"], PAGE["url"])
+
+    def assert_library_refused_unchanged(self):
+        def snapshot():
+            return {path.name: path.read_bytes() for path in self.home.iterdir()}
+        before = snapshot()
+        with self.assertRaises(sqlite3.DatabaseError):
+            Service(self.home, lambda _: False).close()
+        self.assertEqual(snapshot(), before)
+
+    def test_losing_either_database_or_settings_must_not_initialize_a_new_library(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        self.svc.close()
+        for name in ("articles.db", "access.db"):
+            path = self.home / name
+            data = path.read_bytes()
+            path.unlink()
+            self.assert_library_refused_unchanged()
+            path.write_bytes(b"")
+            self.assert_library_refused_unchanged()
+            path.write_bytes(data)
+        db = sqlite3.connect(self.home / "access.db")
+        try:
+            with db:
+                db.execute("DELETE FROM settings")
+        finally:
+            db.close()
+        self.assert_library_refused_unchanged()
+
+    def test_restoring_one_database_after_a_wipe_never_reattaches_old_data(self):
+        self.pair()
+        self.grant(BETA, "d" * 32)
+        self.assertEqual(self.observe(), OK)
+        self.assertEqual(self.observe(2, OTHER), OK)
+        access, articles = self.home / "access.db", self.home / "articles.db"
+        old = {path: path.read_bytes() for path in (access, articles)}
+        self.assertEqual(self.browser.send("forget", view=FULL, host=ALPHA), OK)
+        self.svc.close()
+        for path, data in old.items():
+            current = path.read_bytes()
+            path.write_bytes(data)
+            self.assert_library_refused_unchanged()
+            path.write_bytes(current)
+        self.restart()
+        self.assertEqual(self.browser.send("rebuild", view=FULL), OK)
+        self.assertEqual(self.search()["cards"], [])
+        self.assertEqual(self.search("灰鹭五八")["cards"][0]["url"], OTHER["url"])
+
+    def test_restoring_pre_expiry_articles_and_rolling_back_the_clock_is_refused(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        path = self.home / "articles.db"
+        before = path.read_bytes()
+        self.now += 30 * DAY
+        self.assertEqual(self.search()["cards"], [])
+        self.svc.close()
+        path.write_bytes(before)
+        self.now = NOW
+        self.assert_library_refused_unchanged()
+
+    def test_malformed_pending_cleanup_cannot_become_an_unscoped_wipe(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        self.svc.close()
+        db = sqlite3.connect(self.home / "access.db")
+        try:
+            with db:
+                settings = json.loads(db.execute("SELECT data FROM settings").fetchone()[0])
+                settings["wipe"] = {}
+                settings["target"] = "1" * 32
+                db.execute("UPDATE settings SET data=?", (json.dumps(settings),))
+        finally:
+            db.close()
+        self.assert_library_refused_unchanged()
+
+    def test_process_exit_on_each_side_of_article_commit_resumes_the_same_wipe(self):
+        self.pair()
+        self.grant(BETA, "d" * 32)
+        self.assertEqual(self.observe(1, OTHER), OK)
+        # Terminate without SQLite/Python shutdown or an acknowledgement. The
+        # isolated child has only this temporary synthetic collection.
+        script = """
+import os, sys
+from pathlib import Path
+from onceseen.service import Service
+svc = Service(Path(sys.argv[1]), lambda _: False)
+forget = svc.memory.forget
+def stop(**options):
+    if sys.argv[2] == 'after':
+        forget(**options)
+    os._exit(73)
+svc.memory.forget = stop
+svc.handle('admin:local', dict(op='forget', confirmed=True, host='alpha.test'))
+"""
+        for event, phase in enumerate(("before", "after"), 2):
+            with self.subTest(phase=phase):
+                self.assertEqual(self.observe(event), OK)
+                self.svc.close()
+                child = subprocess.run([sys.executable, "-B", "-c", script, self.home, phase],
+                                       cwd=Path(__file__).resolve().parents[1] / "native", timeout=15)
+                self.assertEqual(child.returncode, 73)
+                db = sqlite3.connect(self.home / "articles.db")
+                try:
+                    self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0],
+                                     2 if phase == "before" else 1)
+                finally:
+                    db.close()
+                self.restart()
+                self.assertEqual(self.browser.send("rebuild", view=FULL), OK)
+                self.assertEqual(self.search()["cards"], [])
+                self.assertEqual(self.search("灰鹭五八")["cards"][0]["url"], OTHER["url"])
 
     def test_wipe_after_disconnect_neither_lists_sites_nor_deletes_other_times(self):
         self.pair()

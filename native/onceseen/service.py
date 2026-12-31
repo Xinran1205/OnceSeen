@@ -45,9 +45,37 @@ def wipe_filter(msg):
     require(host is None or host in HOSTS)
     if start is not None or end is not None:
         require(host is None and type(start) is int and type(end) is int and 0 <= start < end <= 10**14)
-    else:
-        require(host or msg.get("all") is True)
-    return dict(host=host, start=start, end=end)
+        return dict(start=start, end=end)
+    require(host or msg.get("all") is True)
+    return dict(host=host)
+
+
+def _load_state(db):
+    """Reject incomplete access state before replaying any pending deletion."""
+    try:
+        state = json.loads(db.execute("SELECT data FROM settings WHERE id=1").fetchone()[0])
+        require(type(state["revision"]) is int and state["revision"] >= 0)
+        require(type(state["paused"]) is bool)
+        require(state["pair"] is None or re.fullmatch("[a-f0-9]{64}", state["pair"]))
+        require(isinstance(state["grants"], dict) and (not state["grants"] or state["pair"]))
+        for host, grant in state["grants"].items():
+            require(host in HOSTS and _ID.fullmatch(grant["epoch"]) and type(grant["since"]) is int)
+        require(re.fullmatch("[a-f0-9]{32}", state["generation"]))
+        wipe, target = state["wipe"], state["target"]
+        if wipe is None:
+            require(target is None)
+        else:
+            require(re.fullmatch("[a-f0-9]{32}", target) and target != state["generation"])
+            require(isinstance(wipe, dict))
+            if set(wipe) == {"host"}:
+                require(wipe["host"] is None or wipe["host"] in HOSTS)
+            elif set(wipe) == {"end"}:
+                require(type(wipe["end"]) is int)  # original expiry cutoff
+            else:
+                require(set(wipe) == {"start", "end"} and wipe_filter(wipe) == wipe)
+        return state
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise sqlite3.DatabaseError("invalid access state") from None
 
 
 @dataclass
@@ -74,48 +102,67 @@ class Service:
         self.clock = clock or (lambda: time.time_ns() // 1_000_000)
         self.sessions = {}
         self.pending = None
-        self.db = sqlite3.connect(home / "access.db", check_same_thread=False)
-        self.db.execute("PRAGMA secure_delete=ON")
-        self.db.execute("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
-        existing = self.db.execute("SELECT data FROM settings WHERE id=1").fetchone()
-        self.state = json.loads(existing[0]) if existing else dict(
-            pair=None, paused=False, grants={}, revision=0, wipe=None)
-        # Missing access metadata must never attach an existing collection to a new profile.
-        if not existing:
-            require(not (home / "articles.db").exists())
-            self._save()
-        self.memory = Memory(home / "articles.db", tz=tz)
+        access, articles = home / "access.db", home / "articles.db"
+        existing = access.exists()
+        if existing != articles.exists():
+            raise sqlite3.DatabaseError("incomplete library")
+        self.db = sqlite3.connect(access, check_same_thread=False)
+        self.memory = None
+        try:
+            self.db.execute("PRAGMA secure_delete=ON")
+            if existing:
+                self.state = _load_state(self.db)
+            self.memory = Memory(articles, tz=tz)
+            generation = self.memory._generation()
+            if existing:
+                if generation not in (self.state["generation"], self.state["target"]):
+                    raise sqlite3.DatabaseError("inconsistent library generation")
+            else:
+                self.db.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
+                self._save(dict(pair=None, paused=False, grants={}, revision=0,
+                                generation=generation, wipe=None, target=None))
+        except Exception:
+            if self.memory is not None:
+                self.memory.close()
+            self.db.close()
+            raise
 
     def close(self):
         self.memory.close()
         self.db.close()
 
-    def _save(self):
-        try:
-            with self.db:
-                self.db.execute("REPLACE INTO settings VALUES(1,?)", (json.dumps(self.state),))
-        except sqlite3.Error:
-            self.sessions.clear()
-            self.state = json.loads(self.db.execute("SELECT data FROM settings WHERE id=1").fetchone()[0])
-            raise
+    def _save(self, state):
+        with self.db:
+            self.db.execute("REPLACE INTO settings VALUES(1,?)", (json.dumps(state),))
+        self.state = state
 
-    def _invalidate(self, wipe):
-        self.state["revision"] += 1
-        self.state["wipe"] = wipe
+    def _discard_tickets(self):
         for session in self.sessions.values():
             session.cards.clear()
             session.openings.clear()
-        self._save()  # persist lock before changing article/FTS rows
 
-    def _change(self, wipe=None):
-        self._invalidate(wipe)
+    def _change(self, wipe=None, **changes):
+        self._discard_tickets()
+        updated = dict(self.state, revision=self.state["revision"] + 1, **changes)
+        if wipe is None:
+            self._save(updated)
+            return
+        # Even if the first access write fails, keep this process locked.
+        self.state = dict(updated, wipe=wipe, target=secrets.token_hex(16))
         self._finish_wipe()
 
     def _finish_wipe(self):
-        if self.state["wipe"] is not None:
-            self.memory.forget(**self.state["wipe"])
-            self.state["wipe"] = None
-            self._save()
+        state = self.state
+        if state["wipe"] is None:
+            return
+        self._save(state)  # durable scope and target before changing any article
+        generation = self.memory._generation()
+        if generation == state["generation"]:
+            self.memory._commit_wipe(state["wipe"], state["target"])
+        elif generation != state["target"]:
+            raise sqlite3.DatabaseError("inconsistent library generation")
+        # If only the last access commit failed, retry it without a second wipe.
+        self._save(dict(state, generation=state["target"], target=None, wipe=None))
 
     def _pair(self, connection, session, op):
         require(not self.state["pair"])
@@ -132,8 +179,7 @@ class Service:
             return {"pairCode": code}
         self.pending = None
         require(time.monotonic() < deadline and answers == [True])
-        self.state["pair"] = session.identity
-        self._save()
+        self._save(dict(self.state, pair=session.identity))
         return {"paired": True}
 
     def handle(self, connection: str, message: dict) -> dict:
@@ -146,6 +192,7 @@ class Service:
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return {"ok": False, "error": "denied"}
         except (sqlite3.Error, OSError):
+            self._discard_tickets()
             return {"ok": False, "error": "storage"}
 
     def _handle(self, connection, m):
@@ -155,14 +202,13 @@ class Service:
             if self.pending and self.pending[0] == connection:
                 self.pending = None
             return {}
-        self._finish_wipe()
         if connection.startswith("admin:"):
             require(op in ("forget", "unpair") and m.get("confirmed") is True)
+            self._finish_wipe()
             if op == "unpair":
-                self.state.update(grants={}, pair=None, paused=False)
                 self.sessions.clear()
                 self.pending = None
-                self._change({"host": None})
+                self._change({"host": None}, grants={}, pair=None, paused=False)
             else:
                 self._change(wipe_filter(m))
             return {}
@@ -170,36 +216,38 @@ class Service:
                 and type(m["seq"]) is int)
         if op == "hello":
             require(connection not in self.sessions and m["seq"] == 0 and _ID.fullmatch(m["token"]))
+            self._finish_wipe()
             identity = hashlib.sha256(m["token"].encode("ascii")).hexdigest()
             self.sessions[connection] = Session(identity)
             return dict(paired=self.state["pair"] == identity)
         session = self.sessions[connection]
         require(m["seq"] == session.seq + 1)
         session.seq += 1
+        self._finish_wipe()
         if op in ("begin", "confirm"):
             return self._pair(connection, session, op)
         require(self.state["pair"] and hmac.compare_digest(session.identity, self.state["pair"]))
         require(op in ("status", "bind", "release", "observe", "verify", "grant", "search",
                        "open", "pause", "rebuild", "forget") and isinstance(m["proof"], dict))
-        grants = self.state["grants"]
         for host, epoch in m.get("removed", {}).items():
+            grants = self.state["grants"]
             if host in grants and grants[host]["epoch"] == epoch:
-                del grants[host]
-                self._change({"host": host})
+                self._change({"host": host}, grants={h: g for h, g in grants.items() if h != host})
+        grants = self.state["grants"]
         proof = m["proof"]
         active = {h: g for h, g in grants.items() if proof.get(h) == g["epoch"]}
         now = self.clock()
         try:
-            expired = self.memory.expire(now)
+            expired = self.memory._has_expired(now)
         except (sqlite3.Error, OSError):
             # Save the original exclusive cutoff. The clock may have moved
             # backwards by the time the next request can finish this deletion.
-            self._invalidate({"end": now - _RETENTION_MS + 1})
+            self._change({"end": now - _RETENTION_MS + 1})
             raise
         if expired:
             # A new visit can mask an expiry in the next reported count.
             # Invalidate in-flight results across every view of the old revision.
-            self._change()
+            self._change({"end": now - _RETENTION_MS + 1})
         if op == "rebuild":
             require(session.scopes[m["view"]] == "*")
             self.memory.rebuild()
@@ -250,8 +298,7 @@ class Service:
             if host in grants:
                 require(grants[host]["epoch"] == m["epoch"])
             else:
-                grants[host] = {"epoch": m["epoch"], "since": now}
-                self._change()
+                self._change(grants={**grants, host: {"epoch": m["epoch"], "since": now}})
             return {}
         if op == "search":
             session.cards.pop(view, None)
@@ -283,8 +330,7 @@ class Service:
         require(scope == "*")
         if op == "pause":
             require(type(m["paused"]) is bool)
-            self.state["paused"] = m["paused"]
-            self._change()
+            self._change(paused=m["paused"])
         elif op == "forget":
             self._change(wipe_filter(m))
         else:

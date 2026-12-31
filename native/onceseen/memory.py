@@ -15,6 +15,7 @@ _HAN = r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]"
 _WORDS = re.compile(f"({_HAN}+)|[a-z0-9]+(?:\\+\\+|#)?")
 _QUOTES = re.compile(r'“([^”]+)”|"([^"]+)"')
 _WHEN = re.compile(r"(只|仅)?(?:限|看|查|搜|查询|搜索)?(上周|上星期|今天|今日)的?")
+_PREFACE = re.compile(r"^\s*(?:我)?(?:好像|记得|似乎)(?:打开|看|读|浏览)(?:了|过)")
 
 
 def _normal(text):
@@ -61,6 +62,16 @@ def _index(host):
     return "fts_" + hashlib.sha256(host.encode()).hexdigest()
 
 
+def _fingerprint(title, body):
+    return hashlib.sha256((title + "\0" + body).encode()).digest()
+
+
+def _paragraphs(title, body, fingerprint):
+    if not isinstance(title, str) or not isinstance(body, str) or _fingerprint(title, body) != fingerprint:
+        raise sqlite3.DatabaseError("inconsistent source version")
+    return json.loads(body)
+
+
 def _add_terms(db, table, version, title, paragraphs):
     terms = set(_tokens(title))
     for paragraph in paragraphs:
@@ -104,17 +115,23 @@ class Memory:
 
     def __init__(self, db: Path, *, tz: tzinfo | None = None):
         self._tz = tz
+        self._checked = {}
+        creating = str(db) == ":memory:" or not Path(db).exists()
         self._db = conn = sqlite3.connect(db, check_same_thread=False)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("PRAGMA secure_delete=ON")
-            conn.execute("PRAGMA journal_mode=DELETE")
             schema = conn.execute("PRAGMA user_version").fetchone()[0]
-            if schema == 0 and not conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
+            if creating and schema == 0 and not conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
+                conn.execute("PRAGMA journal_mode=DELETE")
                 conn.executescript("""
                     BEGIN IMMEDIATE;
+                    CREATE TABLE library (
+                        id INTEGER PRIMARY KEY CHECK(id=1), generation TEXT NOT NULL
+                    );
+                    INSERT INTO library VALUES(1, lower(hex(randomblob(16))));
                     CREATE TABLE versions (
                         id INTEGER PRIMARY KEY, host TEXT NOT NULL, url TEXT NOT NULL,
                         title TEXT NOT NULL, body TEXT NOT NULL, fingerprint BLOB NOT NULL,
@@ -127,10 +144,10 @@ class Memory:
                     );
                     CREATE INDEX by_time ON events(at);
                     CREATE INDEX by_version ON events(version, at);
-                    PRAGMA user_version=1;
+                    PRAGMA user_version=2;
                     COMMIT;
                 """)
-            elif schema != 1:
+            elif schema != 2:
                 raise sqlite3.DatabaseError("unsupported memory schema")
         except Exception:
             conn.close()
@@ -138,6 +155,19 @@ class Memory:
 
     def close(self):
         self._db.close()
+
+    def _generation(self):
+        row = self._db.execute("SELECT generation FROM library WHERE id=1").fetchone()
+        if not row or not isinstance(row[0], str) or not re.fullmatch("[a-f0-9]{32}", row[0]):
+            raise sqlite3.DatabaseError("missing library generation")
+        return row[0]
+
+    def _commit_wipe(self, scope, generation):
+        # The update starts the same SQLite transaction that forget commits.
+        # The outer guard rolls it back even if forget fails before its first SQL.
+        with self._db as db:
+            db.execute("UPDATE library SET generation=? WHERE id=1", (generation,))
+            self.forget(**scope)
 
     def count(self, host: str) -> int:
         return self._db.execute("""
@@ -152,7 +182,7 @@ class Memory:
         if not host or not paragraphs or not event:
             raise ValueError("missing required fields")
         body = json.dumps(paragraphs, ensure_ascii=False, separators=(",", ":"))
-        fingerprint = hashlib.sha256((title + "\0" + body).encode()).digest()
+        fingerprint = _fingerprint(title, body)
         with self._db as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT id FROM versions WHERE url=? AND fingerprint=?",
@@ -175,20 +205,33 @@ class Memory:
             db.execute("INSERT INTO events VALUES (?,?,?)", (event, at, version))
 
     def _reindex(self, host):
+        self._checked.pop(host, None)
         table = _index(host)
         self._db.execute(f"DROP TABLE IF EXISTS {table}")
-        rows = self._db.execute("SELECT id,title,body FROM versions WHERE host=?", (host,))
-        for i, (version, title, body) in enumerate(rows):
+        rows = self._db.execute("SELECT id,title,body,fingerprint FROM versions WHERE host=?", (host,))
+        for i, (version, title, body, fingerprint) in enumerate(rows):
             if i == 0:
                 _create_index(self._db, table)
-            _add_terms(self._db, table, version, title, json.loads(body))
+            _add_terms(self._db, table, version, title, _paragraphs(title, body, fingerprint))
 
     def rebuild(self):
         with self._db as db:
             db.execute("BEGIN IMMEDIATE")
-            hosts = db.execute("SELECT DISTINCT host FROM versions").fetchall()
-            for (host,) in hosts:
+            db.execute("DELETE FROM versions WHERE NOT EXISTS (SELECT 1 FROM events WHERE version=id)")
+            hosts = [row[0] for row in db.execute("SELECT DISTINCT host FROM versions")]
+            # A lost source partition must not leave its old search terms behind.
+            self._drop_orphans({_index(host) for host in hosts})
+            for host in hosts:
                 self._reindex(host)
+
+    def _drop_orphans(self, live):
+        self._checked.clear()
+        tables = self._db.execute("""
+            SELECT name FROM sqlite_schema WHERE type='table' AND sql LIKE 'CREATE VIRTUAL TABLE%fts5%'
+        """).fetchall()
+        for (name,) in tables:
+            if re.fullmatch("fts_[a-f0-9]{64}", name) and name not in live:
+                self._db.execute(f"DROP TABLE {name}")
 
     def forget(self, *, host: str | None = None, start: int | None = None, end: int | None = None):
         """Intersect exact host and [start, end). No filters clears the whole library."""
@@ -206,13 +249,21 @@ class Memory:
             """).fetchall()
             # Replacing the affected partitions removes derived postings as well
             # as source text. Failure rolls back the entire deletion.
-            for affected in {row[0] for row in removed}:
+            affected_hosts = {row[0] for row in removed}
+            if host is not None and start is None and end is None:
+                affected_hosts.add(host)
+            for affected in affected_hosts:
                 self._reindex(affected)
+            if host is None and start is None and end is None:
+                self._drop_orphans(set())
+
+    def _has_expired(self, now):
+        return self._db.execute("SELECT 1 FROM events WHERE at<=? LIMIT 1",
+                                (now - _RETENTION_MS,)).fetchone() is not None
 
     def expire(self, now: int):
-        cutoff = now - _RETENTION_MS
-        if self._db.execute("SELECT 1 FROM events WHERE at<=? LIMIT 1", (cutoff,)).fetchone():
-            self.forget(end=cutoff + 1)
+        if self._has_expired(now):
+            self.forget(end=now - _RETENTION_MS + 1)
             return True
         return False
 
@@ -222,12 +273,15 @@ class Memory:
         period, start, end = _window(period, text, now, self._tz)
         result = dict(cards=[], ambiguous=False, period=period, start=start, end=end)
         phrases = [a or b for a, b in _QUOTES.findall(text)]
-        words = set(_tokens(" ".join(phrases) if phrases else _WHEN.sub(" ", text)))
+        clues = " ".join(phrases) if phrases else _WHEN.sub(" ", text)
+        words = set(_tokens(clues))
         # In a long descriptive query, 记忆的… contributes 忆的 regardless of
         # topic. Do not let that boundary supply the deciding clue. Keep
         # short and explicitly quoted input literal.
         if not phrases and len(words) > 3:
-            informative = {word for word in words if "的" not in word}
+            # Only strip a leading recollection such as “好像打开了”. An
+            # article can legitimately be about 打开, even in a long query.
+            informative = {word for word in _tokens(_PREFACE.sub("", clues)) if "的" not in word}
             if len(informative) >= 3:
                 words = informative
         if not words:
@@ -239,14 +293,23 @@ class Memory:
         expression = " OR ".join(f'"{word}"' for word in sorted(words))
         params = dict(terms=expression, now=now, start=start, end=end, hard=period in ("week", "today"))
         best = {}
+        data_version = self._db.execute("PRAGMA data_version").fetchone()[0]
         for host in set(hosts):
             if not self._db.execute("SELECT 1 FROM versions WHERE host=? LIMIT 1", (host,)).fetchone():
                 continue
             table = _index(host)
+            # A lost row can make a working FTS table silently miss an article.
+            # Check once per authorized partition, or after another connection
+            # changes the file. Our own writes update source and FTS together.
+            if self._checked.get(host) != data_version:
+                expected = self._db.execute("SELECT count(*) FROM versions WHERE host=?", (host,)).fetchone()[0]
+                if self._db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] != expected:
+                    raise sqlite3.DatabaseError("incomplete index")
+                self._checked[host] = data_version
             # Repeated visits to a version share the text. Read it once, paired
             # with its best eligible observation, never the date of another version.
             rows = self._db.execute(f"""
-                SELECT v.url,v.title,v.body,e.at,e.event FROM {table}(:terms) AS f
+                SELECT v.url,v.title,v.body,v.fingerprint,e.at,e.event FROM {table}(:terms) AS f
                 JOIN versions AS v ON v.id=f.rowid
                 JOIN events AS e ON e.rowid=(
                     SELECT rowid FROM events
@@ -258,7 +321,7 @@ class Memory:
                 WHERE v.host=:host
             """, {**params, "host": host})
             for row in rows:
-                paragraphs = json.loads(row["body"])
+                paragraphs = _paragraphs(row["title"], row["body"], row["fingerprint"])
                 match = _match(words, phrases, row["title"], paragraphs)
                 if not match:
                     continue

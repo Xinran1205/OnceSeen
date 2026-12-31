@@ -4,6 +4,7 @@ import ctypes
 from datetime import timedelta, timezone
 import os
 from pathlib import Path
+import sqlite3
 import sys
 
 from onceseen import ORIGIN, install, transport
@@ -46,7 +47,11 @@ def run():
             if app is None:
                 if msg["op"] == "_disconnect":
                     return {}
-                app = Service(home, (lambda code: True) if lab else confirm, **options)
+                try:
+                    app = Service(home, (lambda code: True) if lab else confirm, **options)
+                except (OSError, sqlite3.Error, ValueError):
+                    # Do not treat a missing or incompatible collection as an unpaired profile.
+                    return {"ok": False, "error": "storage"}
             return app.handle(conn, msg)
 
         try:

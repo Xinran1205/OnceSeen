@@ -80,6 +80,15 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual({c["url"] for c in self.find("记忆")["cards"]}, {A, B, C})
         self.assertEqual([c["url"] for c in self.find("“工作记忆的容量”")["cards"]], [C])
 
+    def test_recall_preface_is_not_an_independent_article_clue(self):
+        self.base(second=ms(25, 9))
+        query = "上周好像打开了讲 Agent 长期记忆的文章，提到图二分为三类，哪篇可能是"
+        found = self.find(query)
+        self.assertTrue(found["ambiguous"])
+        self.assertCountEqual([c["url"] for c in found["cards"]], [A, B])
+        for literal in ("打开", "打开另一个网站", "“打开另一个网站”"):
+            self.assertEqual([c["url"] for c in self.find(literal)["cards"]], [C])
+
     def test_swapping_times_changes_the_winner_even_with_an_earlier_copy(self):
         for first, second, expected in [(ms(24), ms(29), A), (ms(29), ms(24), B)]:
             self.memory.forget()
@@ -244,3 +253,85 @@ class MemoryTests(unittest.TestCase):
         self.assertFalse(self.memory.valid("incomplete"))
         self.memory.rebuild()
         self.assertEqual([c["url"] for c in self.find()["cards"]], [A])
+
+    def test_silent_index_loss_and_damaged_source_do_not_report_no_matches(self):
+        self.visit("a", A, ms(24))
+        self.assertEqual(self.find()["cards"][0]["url"], A)
+        db = sqlite3.connect(self.path)
+        try:
+            table, = db.execute("SELECT name FROM sqlite_schema WHERE sql LIKE 'CREATE VIRTUAL TABLE%fts5%'").fetchone()
+            with db:
+                db.execute(f"DELETE FROM {table}")
+            with self.assertRaises(sqlite3.DatabaseError):
+                self.find()
+            self.memory.rebuild()
+            self.assertEqual(self.find()["cards"][0]["url"], A)
+            with db:
+                db.execute("UPDATE versions SET body=?", ('["改动后仍含 Agent 长期记忆"]',))
+            with self.assertRaises(sqlite3.DatabaseError):
+                self.find()
+            with self.assertRaises(sqlite3.DatabaseError):
+                self.memory.rebuild()
+            self.memory.forget(host="alpha.test")
+            self.assertEqual(self.find()["cards"], [])
+        finally:
+            db.close()
+
+    def test_index_check_is_limited_to_cold_authorized_partitions(self):
+        self.base()
+        checks = 0
+
+        def track(sql):
+            nonlocal checks
+            if sql.startswith("SELECT count(*) FROM fts_"):
+                checks += 1
+
+        self.memory._db.set_trace_callback(track)
+        try:
+            for _ in range(3):
+                self.find(hosts=["alpha.test"])
+            self.assertEqual(checks, 1)
+            self.find()
+            self.assertEqual(checks, 2)
+        finally:
+            self.memory._db.set_trace_callback(None)
+
+    def test_rebuild_prunes_orphans_even_if_a_partition_lost_all_its_sources(self):
+        self.visit("gone", A, ms(24), ["orphanuniquemarker"])
+        self.visit("lost", C, ms(25), ["unlinkeduniquemarker"])
+        self.visit("keep", B, ms(25))
+        db = self.memory._db
+        with db:
+            db.execute("DELETE FROM events WHERE event IN ('gone', 'lost')")
+            db.execute("DELETE FROM versions WHERE url=?", (A,))
+        self.memory.rebuild()
+        self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0], 1)
+        self.assertNotIn(b"orphanuniquemarker", self.path.read_bytes())
+        self.assertNotIn(b"unlinkeduniquemarker", self.path.read_bytes())
+        self.assertEqual([card["url"] for card in self.find()["cards"]], [B])
+        with db:
+            db.execute("DELETE FROM events")
+            db.execute("DELETE FROM versions")
+        self.memory.rebuild()
+        self.assertEqual(db.execute("SELECT name FROM sqlite_schema WHERE name GLOB 'fts_*'").fetchall(), [])
+
+    def test_in_memory_schema_and_refusal_of_v1_without_migration(self):
+        temporary = Memory(":memory:")
+        try:
+            self.assertEqual(temporary.count("alpha.test"), 0)
+        finally:
+            temporary.close()
+        old = self.path.with_name("v1.db")
+        db = sqlite3.connect(old)
+        try:
+            db.executescript("""
+                CREATE TABLE versions(id INTEGER PRIMARY KEY, title TEXT);
+                INSERT INTO versions VALUES(1, 'legacyuniquemarker');
+                PRAGMA user_version=1;
+            """)
+        finally:
+            db.close()
+        before = old.read_bytes()
+        with self.assertRaises(sqlite3.DatabaseError):
+            Memory(old).close()
+        self.assertEqual(old.read_bytes(), before)
