@@ -12,7 +12,7 @@
 | 本机组件和云端 Agent 各管什么 | [部署与查询](architecture.md) · [逐轮协议和预算](architecture.md#主动深搜的逐轮协议) |
 | 撤权、断桥和删除有何区别 | [授权与副本生命周期](privacy.md) |
 | 怎样证明找对，何时拒收 | [评测和计分](evaluation.md) · [合成底稿](evaluation/fixture.yaml) |
-| 平台实际能力、安装与恢复 | [AgentFlow 契约](integrations/agentflow.md) |
+| 平台实际能力、安装与恢复 | [AgentFlow 契约与复跑](integrations/agentflow.md) · [双路实测](integrations/delivery.md) |
 | 最近完成什么，怎样继续 | [短交接](../HANDOFF.md) · [协作约定](../AGENTS.md) · [工作流](workflow.md) |
 
 **首项本机找回正在实施。** [提案](../openspec/changes/recall-visited-article/proposal.md)定范围，[场景](../openspec/changes/recall-visited-article/specs/article-recall/spec.md)定可见行为，[设计](../openspec/changes/recall-visited-article/design.md)说明实现边界，[任务](../openspec/changes/recall-visited-article/tasks.md)记录每步交付。

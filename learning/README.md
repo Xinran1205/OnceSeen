@@ -59,7 +59,13 @@ C1 正文有“短期记忆”，贡献“期记、记忆”。标题有“记�
 | 两路交付结果相同，都说乙站是上周访问的 | [Q08 与平台合成消息](../docs/integrations/agentflow.md#一对可用于审查的合成消息) | 把正文和来源一起改错，两者仍能自洽。独立查 `v4` 才能拒收。若只丢了回信，则先[查原任务](../docs/integrations/agentflow.md#失联撤权与迟到)，不能改走 Direct 再做一次。 |
 | 补搜找对了，用户却没看到答案 | [D02、D04、D07](../docs/evaluation.md#云端判断与受限补搜)与[逐轮协议](../docs/architecture.md#主动深搜的逐轮协议) | 拒绝第二轮预览时，查收件端是否零新增。若发出后才撤权再授，查旧答复是否被挡住、未写缓存、未触发新动作。即便引文正确也不能复用旧许可，已经发送的内容也不能宣称撤回。 |
 
-后两行是后续独立试验的推演。首项开发只验收本机路径。提交验收证据时，请让 AI 按[复跑记录](../docs/evaluation.md#复跑记录)给出同一合成题的正常与失败对照，指出第一处分歧，缺测就留作未知。浏览器验收从[驱动](../tests/browser.mjs)的 `checkLanding` 追到[后台](../extension/src/background.ts)的 `arrive` 和[服务](../native/onceseen/service.py)的 `verify`。只有新证据推翻了原判断，才需要回看[设计决策](../docs/decisions.md)并说明哪项前提变了。
+第四行仍是深搜推演。第三行已做[双路实测](../docs/integrations/delivery.md)。提交验收证据时，请让 AI 按[复跑记录](../docs/evaluation.md#复跑记录)给出同一合成题的正常与失败对照，指出第一处分歧，缺测就留作未知。浏览器验收从[驱动](../tests/browser.mjs)的 `checkLanding` 追到[后台](../extension/src/background.ts)的 `arrive` 和[服务](../native/onceseen/service.py)的 `verify`。只有新证据推翻了原判断，才需要回看[设计决策](../docs/decisions.md)并说明哪项前提变了。
+
+## 两份报告都交付了，谁来拒绝错引
+
+[Q08 的三种改动](../trials/evidence.py)从同一件事开始。甲乙两站原句相同，只有甲在上周出现。若把两条理由互换，正文与来源仍然一一对应，平台会照常发布。先在[独立答案](../trials/oracle.py)查两次事件的时间，再逐条对照 `checks`。只有这一步可以看出，乙站的引文没有支持它被赋予的时间理由。
+
+再换一处。真实交付的报告是错的，调用者手里却有一份字段完全正确的报告。若验收只看这份正确答案和数据库的成功标记，能否证明实际交付正确？[会话测试](../trials/test_session.py)的 `test_rejected_report_cannot_be_repaired_or_bypassed` 演示替换回信。沿 [receipt](../trials/application.py) 与 [Step.decide](../trials/session.py) 追到同一份回信摘要、请求代次和单次采纳记录。这个摘要只防止两次核对的对象错位，同一账户上的恶意程序仍可改写本地文件。对应教材手记为 `JOURNAL.md#two-reports`。
 
 ## 多找到一次，是否真是模型的功劳
 

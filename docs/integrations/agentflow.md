@@ -1,12 +1,12 @@
 # AgentFlow Cloud 接入契约
 
-**设计基线 · 仅完成源码核查。** OnceSeen 尚未构建、安装或运行平台。[独立联调提案](../../openspec/changes/verify-recall-delivery/proposal.md)已经建立，尚未实施。下文的业务绑定、消息和验收方案供首次联调使用。
+**同机合成联调。** [验收清单](../../openspec/changes/verify-recall-delivery/tasks.md)与[实测报告](delivery.md)分别记录已跑通的环节和证据边界。普通搜索保持独立，本试验不进入安装包。
 
 ## 哪一段值得接入
 
 **本机能独立提供只读候选后，尽早另做同机联调。** 同批 1～3 条合成候选，两个独立请求，分别走 Direct 和真实平台，执行相同的同步规则核对。检验错引能否拒收、丢回执能否恢复，以及平台增加的成本。无需模型，不使用真实个人数据或外部服务。
 
-| 谁负责 | 拟议边界 |
+| 谁负责 | 本轮边界 |
 | --- | --- |
 | Windows 本机程序 | Chrome 扩展内的搜索页经 Native Messaging 访问本机能力。打包的 Python 本地服务持有索引与来源映射，不监听 HTTP。设备裁定权限、出站、展示与回源。无平台凭据，停用云应用服务和平台仍能搜索。 |
 | OnceSeen 云应用服务 | 同机独立 Python 进程。每个新请求只选一条路径。Direct 直接调用业务函数，不导入平台包。平台适配器用 `keplith.Client` 提交和查收据。两路共用输入验证、核对函数、业务结果格式与验收器。 |
@@ -22,19 +22,42 @@
 
 | 核对对象 | 客户端 | 安装版 Worker |
 | --- | --- | --- |
-| 本地 HEAD 与远端 `codex/project-review`，`218afc0f16771df8e7f23bd815920b58ebeaed5f` | `keplith-client` 0.19.0 | `keplith-worker` 0.2.0 |
-| 远端 `main`，`78a6de2` | 0.7.0 | 无 `worker/pyproject.toml` |
+| 本地 HEAD、远端 `main` 与 `codex/project-review`，`218afc0f16771df8e7f23bd815920b58ebeaed5f` | `keplith-client` 0.19.0 | `keplith-worker` 0.2.0 |
 
 **再核对**　在平台仓用 `git ls-remote --heads origin main codex/project-review` 查远端头，与 `git rev-parse HEAD` 对照。用 `git ls-tree -r 218afc0 -- pyproject.toml worker/pyproject.toml` 和 `git show` 核对两包，均需 Python ≥3.10。远端可见仅证明当时的源码位置，未核实公开发行包。缺匹配版本时记录阻塞，继续 Direct，禁止混装。
 
-**获准联调后**　按 `docs/installed-worker.md`、`tools/try_function.py` 从干净导出副本构建两个 wheel 和同提交控制服务（JDK 21、Maven、隔离 PostgreSQL，平台验收脚本另需 Node 24）。记录提交、构建工具、产物摘要与实际导入路径。仓外分环境离线安装，适配器和 Worker 各用自己的包，不依赖相邻源码。核对函数由 OnceSeen 提供。Direct 在未安装两包、未启动平台的环境验收。升级先排空旧实例、核对在途，保留读旧收据能力。
+## 复跑一次同机试验
+
+先按[本机开发](../development.md)准备 Windows 目录测试包、Chrome for Testing、Node 24 和项目虚拟环境。关闭演示，使用专用临时配置。Direct 入口只需 OnceSeen。命令会重放五个场景、跑一遍独立应用并在退出后重跑普通 Q01。单元测试不启动平台。
+
+```powershell
+& .\.venv\Scripts\python.exe -B -W error -m unittest discover -s trials
+& .\.venv\Scripts\python.exe -B trials\run.py
+```
+
+平台组另需上表固定的干净邻仓、JDK 21、可离线完成控制服务打包的 Maven 缓存和临时 PostgreSQL。仅在缺依赖时准备缓存。构建脚本用 pip 为临时构建环境安装工具，按确切提交导出源码后构建，删除导出副本，再分别离线安装两个 wheel。只使用自己构建的全新仓外目录。缺少匹配制品就保留未测。
+
+```powershell
+npm.cmd cache add 'https://registry.npmjs.org/@embedded-postgres/windows-x64/-/windows-x64-17.12.0-beta.19.tgz' --ignore-scripts
+$build = Join-Path $env:TEMP ("OnceSeenBuild-" + [guid]::NewGuid().ToString('N'))
+& .\.venv\Scripts\python.exe -B trials\build.py $build
+& .\.venv\Scripts\python.exe -B trials\run.py --build $build
+```
+
+需要故障组时，以下命令含完整双路对照。最后一个开关仅同意本次故障演练中符合条件的各步骤**原键原文再提交一次，可能首次执行**。不带开关不会做这些重发。运行时不要并发启动另一份浏览器测试。
+
+```powershell
+& .\.venv\Scripts\python.exe -B trials\run.py --build $build --faults --allow-one-resend
+```
+
+[驱动](../../trials/run.py)先跑 Direct，再从新的浏览器配置取得第二批观测，关闭 Chrome 后才起平台。使用临时库和一次性凭据，不接受外部地址、任意请求或已有库。每轮结束销毁运行副本，构建目录含可复用的包、工具清单和摘要，复核后可单独移除。升级前排空旧实例，核对在途和读旧收据能力。
 
 ## 一次核验如何交付
 
-1. **提交前**　拟用 `onceseen-evidence/1`。在控制服务配置 A 身份、安装版 `serve` 和客户端同时绑定同一名称与字符串版本，语义改变换版本。依 `Access.java` 给控制服务配置四把不同的必需密钥（调用方、Worker A、Worker B、交接）。给 A 父进程的 `AF_WORKER_KEY` 取服务侧 `AF_WORKER_A_KEY` 对应值。所有业务调用方共享 `local` 身份，不能隔离用户。适配器只取调用方凭据，Worker 父进程只取所配身份的执行凭据。安装版以完整 `--poll --track-instance` 登记轮询。登记错配或响应不明就退出，禁止改普通轮询。当前只有 A、B 两种可配置绑定，进程会顺序领取匹配任务，试验使用独立实例和空库。
+1. **提交前**　本轮使用 `onceseen-evidence/1`。在控制服务配置 A 身份、安装版 `serve` 和客户端同时绑定同一名称与字符串版本，语义改变换版本。依 `Access.java` 给控制服务配置四把不同的必需密钥（调用方、Worker A、Worker B、交接）。给 A 父进程的 `AF_WORKER_KEY` 取服务侧 `AF_WORKER_A_KEY` 对应值。所有业务调用方共享 `local` 身份，不能隔离用户。适配器只取调用方凭据，Worker 父进程只取所配身份的执行凭据。安装版以完整 `--poll --track-instance` 登记轮询。登记错配或响应不明就退出，禁止改普通轮询。当前只有 A、B 两种可配置绑定，进程会顺序领取匹配任务，试验使用独立实例和空库。
 2. **派发前校验**　只放行合成夹具。空候选直接给出“在本次范围内没有候选”，非法输入拒绝，已撤权或过期直接失效，均不调用核验函数、不提交 Run。正常输入在两路应用同一白名单。子进程复验，对绕过预检的非法输入返回业务拒绝，转换为 `REJECTED`。空候选误入 Worker 也拒绝。
-3. **输入**　`Client.start(path, *, agent, version, input)` 的 JSON 正文只有 `agent`、`version` 和 `input`。SDK 另以 `Idempotency-Key` 请求头传递提交键。`input` 是一个 JSON 字符串，内层拟含一次性请求标识、合成查询线索、时间约束的强弱、1～3 条候选。每条仅含本次唯一证据键、相对时间关系、必要的证据类型和短摘录。禁止密钥、账号、完整网页、URL、路径和可执行指令。临时键在本机映射到来源、版本、片段与事件，不能凭键联网取文。
-4. **执行与返回**　公开入口 `keplith_worker.serve(agent, version, function, convert, *, timeout_seconds=60)` 接收两个同步单参数回调。函数只收到字符串，转换器只收到函数结果。拟由函数保留请求标识和逐条判定，转换器把可举证的结果编码为 `Report(body, sources)`。正文是含请求标识、结论、逐项证据键和理由、是否建议补搜的 JSON 字符串。来源是按正文首次引用顺序去重的键列表。不得让模型选择文件、链接或触发工具。
+3. **输入**　`Client.start(path, *, agent, version, input)` 的 JSON 正文只有 `agent`、`version` 和 `input`。SDK 另以 `Idempotency-Key` 请求头传递提交键。`input` 是一个 JSON 字符串，内层含一次性请求标识、合成查询线索、时间约束的强弱、1～3 条候选。每条仅含本次唯一证据键、相对时间关系、必要的证据类型和短摘录。禁止密钥、账号、完整网页、URL、路径和可执行指令。临时键在本机映射到来源、版本、片段与事件，不能凭键联网取文。
+4. **执行与返回**　公开入口 `keplith_worker.serve(agent, version, function, convert, *, timeout_seconds=60)` 接收两个同步单参数回调。函数只收到字符串，转换器只收到函数结果。由函数保留请求标识和逐条判定，转换器把可举证的结果编码为 `Report(body, sources)`。正文是含请求标识、结论、逐项证据键和理由、是否建议补搜的 JSON 字符串。来源是按正文首次引用顺序去重的键列表。不得让模型选择文件、链接或触发工具。
 5. **验收**　核对原请求、绑定、尝试、发布编号、当前查询代次和授权，再由应用校验内层结构、键序、真实证据、版本与理由。对未识别字段、重复键和越界值拒收。终态详情不回显原始输入，不能靠收据重建键映射。失去映射就不展示。打开前由本机重新确认权限和位置。
 
 平台外层字段按 UTF-16 代码单元计数，名称和版本各 ≤128，输入、报告正文、未确认原文各 ≤65,536，来源 1～32 条、每条 ≤1,024，失败说明 ≤2,048。字符串不可全空白、带 NUL 或孤立代理码元。应用在序列化后校验，不能截断 JSON 或用占位来源凑数。平台不会替业务验证字符串内的 JSON。
@@ -42,7 +65,7 @@
 | 业务判定 | 平台路径 | 两路共同的用户语义 |
 | --- | --- | --- |
 | 有支持证据 | `Report` → `succeeded` | 业务验收通过才显示“可能是这篇”，指出线索与未知项。 |
-| 有可核实的排除证据 | 候选方案为 `Report` → `succeeded`，每条被排除项都要有指向实际冲突的来源 | 仅能说“这组候选均不符合指定条件”。若条件只是模糊印象或有任何项无法排除，降为证据不足。 |
+| 有可核实的排除证据 | `Report` → `succeeded`，每条被排除项都要有指向实际冲突的来源 | 仅能说“这组候选均不符合指定条件”。若条件只是模糊印象或有任何项无法排除，降为证据不足。 |
 | 证据不足且无法形成有据报告 | 固定非空信号 `INSUFFICIENT` → `unconfirmed`、`rawReturn` | 提示线索不足，可追问。未交付报告，不计为已确认的零命中。其他原文保持待核对，不直接回显。 |
 | 拒绝或执行异常 | `REJECTED`、函数或转换异常、无效返回、进程失败或本地超时 → 可发布 `failed` | 有失败收据才确认失败。保留本地检索能力，不能声称没有资料。 |
 
@@ -64,7 +87,7 @@ SDK 独占创建文件并刷新到磁盘，内有端口、提交键、完整请�
 
 ## 一对可用于审查的合成消息
 
-以下是 `onceseen-evidence/1` 拟议的**内层**格式。`input` 与 `Report.body` 各自承载一个序列化字符串。取[评测](../evaluation.md) Q01 的部分线索和 Q08 的错引反例。[合成夹具](../evaluation/fixture.yaml)中，`e1` 对应上周 `A1/v1/p2`，`e2` 对应本周 `B1/v4/p2`。映射和隐藏标签留在本机，不向 Worker 透露目标或转载关系。
+以下是 `onceseen-evidence/1` 的**内层**格式。下例把一次性标识缩写为便于阅读的标签。实际请求和各证据键均为 32 位小写十六进制串，互不相同，缩写不能直接提交。`input` 与 `Report.body` 各自承载一个序列化字符串。取[评测](../evaluation.md) Q01 的部分线索和 Q08 的错引反例。[合成夹具](../evaluation/fixture.yaml)中，`e1` 对应上周 `A1/v1/p2`，`e2` 对应本周 `B1/v4/p2`。映射和隐藏标签留在本机，不向 Worker 透露目标或转载关系。
 
 ```json
 {
@@ -90,7 +113,7 @@ SDK 独占创建文件并刷新到磁盘，内有端口、提交键、完整请�
 }
 ```
 
-对应 `Report.sources` 为 `["e1", "e2"]`。Direct 也要核对业务结果和引用顺序。先交换来源，验正文与来源是否一致。再保留键序，互换两条理由。即使格式全对且两路一致，本机仍须拒绝把本周事件当上周证据。改稿 `A2` 不能继承旧段落，只有下载记录的 PDF `D` 不进候选。正式联调前冻结字段、枚举与判例，补测缺键、重复、未知理由与正文溢出。
+对应 `Report.sources` 为 `["e1", "e2"]`。Direct 也要核对业务结果和引用顺序。先交换来源，验正文与来源是否一致。再保留键序，互换两条理由。即使格式全对且两路一致，本机仍须拒绝把本周事件当上周证据。改稿 `A2` 不能继承旧段落，只有下载记录的 PDF `D` 不进候选。[字段校验](../../trials/evidence.py)与[独立判据](../../trials/oracle.py)分别检验协议与业务正确性。
 
 ## 副本与退出
 
