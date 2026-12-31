@@ -403,7 +403,8 @@ svc.handle('admin:local', dict(op='forget', confirmed=True, host='alpha.test'))
 """
         for event, phase in enumerate(("before", "after"), 2):
             with self.subTest(phase=phase):
-                self.assertEqual(self.observe(event), OK)
+                marker = "interruptedwipemarker"
+                self.assertEqual(self.observe(event, {**PAGE, "paragraphs": [*PAGE["paragraphs"], marker]}), OK)
                 self.svc.close()
                 child = subprocess.run([sys.executable, "-B", "-c", script, self.home, phase],
                                        cwd=Path(__file__).resolve().parents[1] / "native", timeout=15)
@@ -418,6 +419,45 @@ svc.handle('admin:local', dict(op='forget', confirmed=True, host='alpha.test'))
                 self.assertEqual(self.browser.send("rebuild", view=FULL), OK)
                 self.assertEqual(self.search()["cards"], [])
                 self.assertEqual(self.search("灰鹭五八")["cards"][0]["url"], OTHER["url"])
+                self.assertEqual({p.name for p in self.home.iterdir()}, {"articles.db", "access.db"})
+                self.assertNotIn(marker.encode(), (self.home / "articles.db").read_bytes())
+
+    def test_only_confirmed_admin_full_clear_can_replace_a_failed_partial_wipe(self):
+        self.pair()
+        self.grant(BETA, "d" * 32)
+        self.assertEqual(self.observe(), OK)
+        self.now += DAY
+        self.assertEqual(self.observe(2, {**PAGE, "title": "新版"}), OK)
+        self.assertEqual(self.observe(3, OTHER), OK)
+        # The retained version cannot be reindexed. A partial deletion must
+        # not turn into a successful full deletion by itself or on restart.
+        with self.svc.memory._db as db:
+            db.execute("UPDATE versions SET body='[]' WHERE title='新版'")
+        admin = "admin:local"
+        self.assertEqual(self.svc.handle(admin, dict(op="forget", confirmed=True, start=NOW, end=NOW + DAY)),
+                         STORAGE)
+        self.svc.close()
+        self.start()
+        self.assertEqual(self.browser.hello, STORAGE)
+        self.assertEqual(self.svc.handle(admin, dict(op="forget", all=True)), DENIED)
+        self.assertEqual(self.svc.handle(admin, dict(op="forget", confirmed=True, host=BETA)), STORAGE)
+        self.assertEqual(self.svc.memory.count(ALPHA), 2)
+        self.assertEqual(self.svc.memory.count(BETA), 1)
+        self.assertEqual(self.svc.handle(admin, dict(op="forget", confirmed=True, all=True)), OK)
+        self.browser.proof = {ALPHA: "c" * 32, BETA: "d" * 32}
+        self.restart()
+        sites = self.browser.send("status")["sites"]
+        self.assertEqual({s["host"]: s["count"] for s in sites if s["enabled"]}, {ALPHA: 0, BETA: 0})
+
+    def test_confirmed_full_clear_does_not_override_a_generation_mismatch(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        with patch.object(self.svc.memory, "forget", side_effect=sqlite3.OperationalError("full")):
+            self.assertEqual(self.browser.send("forget", view=FULL, host=ALPHA), STORAGE)
+        with self.svc.memory._db as db:
+            db.execute("UPDATE library SET generation=lower(hex(randomblob(16)))")
+        self.assertEqual(self.svc.handle("admin:local", dict(op="forget", confirmed=True, all=True)), STORAGE)
+        self.assertEqual(self.svc.memory.count(ALPHA), 1)
 
     def test_wipe_after_disconnect_neither_lists_sites_nor_deletes_other_times(self):
         self.pair()
@@ -589,6 +629,16 @@ svc.handle('admin:local', dict(op='forget', confirmed=True, host='alpha.test'))
         self.assertEqual(self.browser.send("status")["revision"], current)
         self.assertEqual(self.search()["cards"], [])
         self.assertEqual(self.search("灰鹭五八")["cards"][0]["url"], OTHER["url"])
+
+    def test_expiry_lock_survives_a_failure_to_read_the_article_generation(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        self.now = NOW + 30 * DAY
+        with patch.object(self.svc.memory, "_generation", side_effect=sqlite3.OperationalError("unavailable")):
+            self.assertEqual(self.browser.send("status"), STORAGE)
+        self.now = NOW + DAY
+        self.restart()
+        self.assertEqual(self.search()["cards"], [])
 
     def test_failed_expiry_is_retried_with_original_cutoff_after_clock_rollback(self):
         self.pair()

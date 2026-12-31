@@ -151,13 +151,19 @@ class Service:
         self.state = dict(updated, wipe=wipe, target=secrets.token_hex(16))
         self._finish_wipe()
 
-    def _finish_wipe(self):
+    def _finish_wipe(self, *, replacing_with_all=False):
         state = self.state
         if state["wipe"] is None:
             return
-        self._save(state)  # durable scope and target before changing any article
+        # Persist the cutoff even when the article store is temporarily
+        # unreadable. A later clock rollback cannot undo this decision.
+        self._save(state)
         generation = self.memory._generation()
         if generation == state["generation"]:
+            # A damaged surviving version may prevent reindexing a partial wipe.
+            # Only confirmed local maintenance may replace it with a full clear.
+            if replacing_with_all:
+                return
             self.memory._commit_wipe(state["wipe"], state["target"])
         elif generation != state["target"]:
             raise sqlite3.DatabaseError("inconsistent library generation")
@@ -204,13 +210,14 @@ class Service:
             return {}
         if connection.startswith("admin:"):
             require(op in ("forget", "unpair") and m.get("confirmed") is True)
-            self._finish_wipe()
+            scope = {"host": None} if op == "unpair" else wipe_filter(m)
+            self._finish_wipe(replacing_with_all=scope == {"host": None})
             if op == "unpair":
                 self.sessions.clear()
                 self.pending = None
-                self._change({"host": None}, grants={}, pair=None, paused=False)
+                self._change(scope, grants={}, pair=None, paused=False)
             else:
-                self._change(wipe_filter(m))
+                self._change(scope)
             return {}
         require(connection.startswith("browser:") and type(m["v"]) is int and m["v"] == 1
                 and type(m["seq"]) is int)
