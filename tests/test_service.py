@@ -1,0 +1,431 @@
+"""Synthetic requests at the serialized service boundary, without Chrome or IPC."""
+
+import sqlite3
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from onceseen.service import Service
+
+
+TZ = timezone(timedelta(hours=8))
+NOW = int(datetime(2026, 12, 29, 12, tzinfo=TZ).timestamp() * 1000)
+DAY = 86_400_000
+ALPHA, BETA = "alpha.test", "beta.test"
+FULL, POPUP = "a" * 32, "b" * 32
+PAGE = dict(url="https://alpha.test/articles/17", title="给助手一段更长的过去",
+            paragraphs=["Agent 如何保留以前的经历？", "图二把长期记忆分为三类。"])
+OTHER = dict(url="https://beta.test/articles/42", title="另一篇", paragraphs=["灰鹭五八"])
+DENIED = {"ok": False, "error": "denied"}
+STORAGE = {"ok": False, "error": "storage"}
+OK = {"ok": True}
+
+
+class Browser:
+    """One bridge. The trusted extension, not a page, supplies proof and scopes."""
+
+    def __init__(self, service, profile="1", channel="primary"):
+        self.handle = service.handle
+        self.connection = "browser:" + channel
+        self.proof = {}
+        self.seq = 0
+        self.hello = self.send("hello", token=profile * 32)
+
+    def send(self, op, **kwargs):
+        frame = {"v": 1, "seq": self.seq, "op": op, "proof": self.proof.copy(), **kwargs}
+        self.seq += 1
+        return self.handle(self.connection, frame)
+
+    def approve(self):
+        # Only the system confirmation callback runs concurrently.
+        for _ in range(100):
+            response = self.send("confirm")
+            if "pairCode" not in response:
+                return response
+            threading.Event().wait(0.005)
+        raise AssertionError("confirmation callback did not finish")
+
+    def disconnect(self):
+        self.handle(self.connection, {"op": "_disconnect"})
+
+
+class ServiceTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name)
+        self.now = NOW
+        self.start()
+        self.addCleanup(lambda: self.svc.close())
+
+    def start(self):
+        self.svc = Service(self.home, lambda code: True, clock=lambda: self.now, tz=TZ)
+        self.browser = Browser(self.svc)
+
+    def restart(self):
+        proof = self.browser.proof.copy()
+        self.svc.close()
+        self.start()
+        self.assertTrue(self.browser.hello["paired"])
+        self.browser.proof = proof
+        self.bind()
+
+    def bind(self):
+        self.assertEqual(self.browser.send("bind", view=FULL, scope="*"), OK)
+        self.assertEqual(self.browser.send("bind", view=POPUP, scope=ALPHA), OK)
+
+    def grant(self, host=ALPHA, epoch="c" * 32):
+        self.browser.proof[host] = epoch
+        self.assertEqual(self.browser.send("grant", view=FULL, host=host, epoch=epoch), OK)
+
+    def pair(self):
+        self.assertFalse(self.browser.hello["paired"])
+        self.assertRegex(self.browser.send("begin")["pairCode"], r"^[0-9]{6}$")
+        self.assertEqual(self.browser.approve(), {"ok": True, "paired": True})
+        self.bind()
+        self.grant()
+
+    def observe(self, event=1, page=PAGE, revision=None):
+        if revision is None:
+            revision = self.browser.send("status")["revision"]
+        return self.browser.send("observe", event=f"{event:032x}", revision=revision, **page)
+
+    def search(self, query="记忆", view=FULL, period="auto"):
+        return self.browser.send("search", view=view, query=query, period=period)["result"]
+
+    def open_first(self, view=FULL):
+        card = self.search(view=view)["cards"][0]
+        self.assertEqual(self.browser.send("open", view=view, key=card["key"]), {"ok": True, "url": PAGE["url"]})
+        return card["key"]
+
+    def test_pending_pair_cannot_be_taken_over_or_confirmed_by_another_connection(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.svc.confirm = lambda code: gate.wait(3)
+        other = Browser(self.svc, "2", "other")
+        original = self.browser.send("begin")
+        self.assertEqual(other.send("begin"), DENIED)
+        self.assertEqual(other.send("confirm"), DENIED)
+        self.assertEqual(self.browser.send("confirm"), original)
+        self.assertEqual(self.browser.send("status"), DENIED)
+        gate.set()
+        self.assertTrue(self.browser.approve()["paired"])
+        self.assertEqual(other.send("status"), DENIED)
+        self.assertEqual(other.send("begin"), DENIED)
+
+    def test_decline_expiry_and_disconnect_cannot_leave_a_pair(self):
+        self.svc.confirm = lambda code: False
+        self.browser.send("begin")
+        self.assertEqual(self.browser.approve(), DENIED)
+        self.svc.confirm = lambda code: True
+        with patch("onceseen.service.time.monotonic", return_value=100):
+            self.browser.send("begin")
+        with patch("onceseen.service.time.monotonic", return_value=191):
+            self.assertEqual(self.browser.send("confirm"), DENIED)
+        self.browser.send("begin")
+        self.browser.disconnect()
+        self.browser = Browser(self.svc)
+        self.assertEqual(self.browser.send("confirm"), DENIED)
+        self.pair()
+
+    def test_invalid_protocol_sequence_replay_and_wrong_profile_do_not_mutate(self):
+        for bad in ({"v": 2}, {"v": True}, {"v": 1.0}, {"seq": False}, {"token": "too-short"}):
+            request = {"op": "hello", "v": 1, "seq": 0, "token": "f" * 32, **bad}
+            self.assertEqual(self.svc.handle("browser:bad", request), DENIED)
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        thief = Browser(self.svc, "2", "other")
+        for op in ["status", "unpair", "forget", "bind", "open", "observe", "search"]:
+            with self.subTest(op=op):
+                self.assertEqual(thief.send(op, view=FULL, scope="*", confirmed=True, all=True,
+                                            proof=self.browser.proof, removed=self.browser.proof), DENIED)
+        old = dict(op="forget", v=1, seq=self.browser.seq - 1, view=FULL, all=True,
+                   proof=self.browser.proof)
+        self.assertEqual(self.svc.handle(self.browser.connection, old), DENIED)
+        self.assertEqual(self.svc.handle("page:forged", {**old, "confirmed": True}), DENIED)
+        self.assertEqual(self.search()["cards"][0]["url"], PAGE["url"])
+
+    def test_first_day_records_service_time_and_exposes_only_the_matched_excerpt(self):
+        self.pair()
+        self.assertEqual(self.search()["cards"], [])
+        self.assertTrue(self.search(period="week")["uncovered"])
+        rev = self.browser.send("status")["revision"]
+        self.assertEqual(self.observe(revision=rev - 1), DENIED)
+        self.assertEqual(self.observe(revision=True), DENIED)
+        self.assertEqual(self.observe(revision=float(rev)), DENIED)
+        self.assertEqual(self.browser.send("observe", event="d" * 32, revision=rev,
+                                           at=NOW - 5 * DAY, **PAGE), OK)
+        card = self.search()["cards"][0]
+        self.assertEqual(card["at"], NOW)
+        self.assertEqual(card["quote"], PAGE["paragraphs"][1])
+        self.assertNotIn("paragraphs", card)
+        self.assertNotIn("event", card)
+        self.assertEqual(self.search(period="week")["cards"], [])
+        result = self.search("量子传感器", period="today")
+        self.assertFalse(result["uncovered"])
+        self.assertEqual(result["cards"], [])
+
+    def test_fake_page_metadata_and_oversized_observations_are_denied(self):
+        self.pair()
+        for changes in ({"url": "https://alpha.test/account/1"}, {"url": PAGE["url"] + "?user=x"},
+                        {"url": "https://alpha.test.other/articles/1"}, {"url": OTHER["url"]},
+                        {"paragraphs": ["a" * 2001]}, {"paragraphs": ["x"] * 101},
+                        {"paragraphs": ["x" * 2000] * 21}, {"paragraphs": ["\x00"]},
+                        {"paragraphs": []}, {"title": "  "}):
+            self.assertEqual(self.observe(page={**PAGE, **changes}), DENIED)
+        self.assertEqual(self.search()["cards"], [])
+        self.assertEqual(self.observe(), OK)
+
+    def test_popup_cannot_borrow_scope_or_open_a_full_page_result(self):
+        self.pair()
+        self.grant(BETA, "d" * 32)
+        self.assertEqual(self.observe(2, OTHER), OK)
+        card = self.search("灰鹭五八")["cards"][0]
+        self.assertEqual(card["url"], OTHER["url"])
+        self.assertEqual(self.browser.send("bind", view=POPUP, scope="*"), DENIED)
+        result = self.browser.send("search", query="灰鹭五八", view=POPUP, host=BETA,
+                                   period="all", scope="*")["result"]
+        self.assertEqual(result["cards"], [])
+        self.assertEqual(self.browser.send("open", key=card["key"], view=POPUP), DENIED)
+        self.assertEqual(self.browser.send("forget", view=POPUP, all=True), DENIED)
+        self.assertEqual(self.browser.send("pause", view=POPUP, paused=True), DENIED)
+        self.assertEqual(self.browser.send("open", key=card["key"], view=FULL)["url"], OTHER["url"])
+
+    def test_missing_proof_locks_results_without_erasing_an_authorized_source(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        key = self.search()["cards"][0]["key"]
+        status = self.browser.send("status", proof={})
+        self.assertTrue(all(not s["enabled"] and "count" not in s for s in status["sites"]))
+        self.assertEqual(self.browser.send("open", key=key, view=FULL, proof={}), DENIED)
+        self.assertEqual(self.browser.send("search", view=FULL, proof={}, period="all", query="记忆"), DENIED)
+        self.browser.disconnect()
+        self.restart()
+        self.assertEqual(self.browser.send("open", view=FULL, key=key), DENIED)
+        self.assertEqual(len(self.search()["cards"]), 1)
+
+    def test_ack_lost_then_regrant_rebuild_and_replay_old_revocation(self):
+        self.pair()
+        self.grant(BETA, "d" * 32)
+        self.assertEqual(self.observe(), OK)
+        self.assertEqual(self.observe(2, OTHER), OK)
+        old_revision = self.browser.send("status")["revision"]
+        old = {BETA: self.browser.proof.pop(BETA)}
+        old_key = self.search()["cards"][0]["key"]
+        self.restart()
+        self.browser.send("status", removed=old)  # discard this response
+        self.restart()
+        self.assertTrue(self.browser.send("status", removed=old)["ok"])
+        self.grant(BETA, "e" * 32)
+        self.assertEqual(self.observe(3, OTHER, old_revision), DENIED)
+        self.assertEqual(self.observe(4, {**OTHER, "paragraphs": ["白鹤六九"]}), OK)
+        self.assertTrue(self.browser.send("status", removed=old)["ok"])
+        self.assertEqual(self.browser.send("rebuild", view=FULL), OK)
+        self.assertEqual(self.search("灰鹭五八")["cards"], [])
+        self.assertEqual(self.search("白鹤六九")["cards"][0]["url"], OTHER["url"])
+        self.assertEqual(self.browser.send("open", key=old_key, view=FULL), DENIED)
+        self.assertEqual(self.search()["cards"][0]["url"], PAGE["url"])
+
+    def test_pending_cleanup_blocks_reads_and_retries_after_restart(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        key = self.open_first()
+        with patch.object(self.svc.memory, "forget", side_effect=sqlite3.OperationalError("synthetic")):
+            self.assertEqual(self.browser.send("forget", view=FULL, host=ALPHA), STORAGE)
+            self.assertEqual(self.browser.send("search", query="记忆", period="all", view=FULL), STORAGE)
+        self.restart()
+        self.assertEqual(self.browser.send("verify", key=key, **PAGE), DENIED)
+        self.assertEqual(self.search()["cards"], [])
+        self.assertEqual(self.browser.send("rebuild", view=FULL), OK)
+        self.assertEqual(self.search()["cards"], [])
+
+    def test_wipe_after_disconnect_neither_lists_sites_nor_deletes_other_times(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        self.now += DAY
+        self.assertEqual(self.observe(2), OK)
+        self.browser.disconnect()
+        admin = "admin:local"
+        self.assertEqual(self.svc.handle(admin, dict(op="status", confirmed=True)), DENIED)
+        wipe = dict(op="forget", start=NOW, end=NOW + DAY)
+        self.assertEqual(self.svc.handle(admin, wipe), DENIED)
+        self.assertEqual(self.svc.handle(admin, dict(wipe, confirmed=True, host=ALPHA)), DENIED)
+        self.assertEqual(self.svc.memory.count(ALPHA), 2)
+        self.assertEqual(self.svc.handle(admin, dict(wipe, confirmed=True)), OK)
+        self.restart()
+        self.assertEqual(self.svc.memory.count(ALPHA), 1)
+        self.assertEqual(self.search()["cards"][0]["at"], NOW + DAY)
+        self.assertEqual(self.svc.handle(admin, dict(op="unpair", confirmed=True)), OK)
+        self.assertEqual(self.browser.send("status"), DENIED)
+        self.browser = Browser(self.svc, "f", "replacement")
+        self.pair()
+        self.assertEqual(self.search()["cards"], [])
+
+    def test_clearing_invalidates_late_observations_even_with_another_event_id(self):
+        self.pair()
+        rev = self.browser.send("status")["revision"]
+        self.assertEqual(self.observe(revision=rev), OK)
+        self.assertEqual(self.observe(revision=rev), OK)
+        self.assertEqual(self.svc.memory.count(ALPHA), 1)
+        key = self.open_first()
+        self.assertEqual(self.browser.send("forget", view=FULL, all=True), OK)
+        self.assertEqual(self.browser.send("verify", key=key, **PAGE), DENIED)
+        self.assertEqual(self.observe(2, revision=rev), DENIED)
+        self.assertEqual(self.search()["cards"], [])
+        self.now += DAY
+        self.assertEqual(self.observe(3), OK)
+        self.assertEqual(self.search()["cards"][0]["at"], self.now)
+
+    def test_open_is_one_shot_and_only_matching_final_page_is_located(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        for changes, landing in [({}, "located"), ({"title": "改稿"}, "changed"),
+                                 ({"paragraphs": [PAGE["paragraphs"][0], "新内容"]}, "changed")]:
+            key = self.open_first()
+            self.assertEqual(self.browser.send("open", key=key, view=FULL), DENIED)
+            result = self.browser.send("verify", key=key, **{**PAGE, **changes})
+            self.assertEqual(result["landing"], landing)
+            self.assertEqual(result.get("index"), 1 if landing == "located" else None)
+            self.assertEqual(self.browser.send("verify", key=key, **PAGE), DENIED)
+        duplicate = {**PAGE, "paragraphs": PAGE["paragraphs"] * 2}
+        self.now += 1
+        self.assertEqual(self.observe(2, duplicate), OK)
+        key = self.open_first()
+        self.assertEqual(self.browser.send("verify", key=key, **duplicate)["landing"], "unknown")
+
+    def test_title_only_match_cannot_quote_or_highlight_the_first_paragraph(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        card = self.search(PAGE["title"])["cards"][0]
+        self.assertEqual(card["quote"], PAGE["title"])
+        key = card["key"]
+        self.assertEqual(self.browser.send("open", view=FULL, key=key)["url"], PAGE["url"])
+        self.assertEqual(self.browser.send("verify", key=key, **PAGE), dict(ok=True, landing="unknown"))
+
+    def test_popup_handoff_survives_release_but_wrong_target_and_reuse_fail(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        key = self.open_first(POPUP)
+        self.assertEqual(self.browser.send("release", view=POPUP), OK)
+        self.assertEqual(self.browser.send("verify", key=key, **PAGE)["landing"], "located")
+        key = self.open_first()
+        other = {**PAGE, "url": "https://alpha.test/articles/999"}
+        self.assertEqual(self.browser.send("verify", key=key, **other), DENIED)
+        self.assertEqual(self.browser.send("verify", key=key, **PAGE), DENIED)
+
+    def test_new_query_timeouts_and_revocation_invalidate_old_results(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        key = self.search()["cards"][0]["key"]
+        self.search("量子传感器")
+        self.assertEqual(self.browser.send("open", view=FULL, key=key), DENIED)
+        with patch("onceseen.service.time.monotonic", return_value=100):
+            key = self.search()["cards"][0]["key"]
+        with patch("onceseen.service.time.monotonic", return_value=221):
+            self.assertEqual(self.browser.send("open", view=FULL, key=key), DENIED)
+            key = self.open_first()
+        with patch("onceseen.service.time.monotonic", return_value=237):
+            self.assertEqual(self.browser.send("verify", key=key, **PAGE), DENIED)
+        key = self.open_first()
+        self.browser.send("status", removed={ALPHA: self.browser.proof.pop(ALPHA)})
+        self.grant(epoch="e" * 32)
+        self.assertEqual(self.browser.send("verify", key=key, **PAGE), DENIED)
+        self.assertEqual(self.search()["cards"], [])
+
+    def test_paused_verification_does_not_renew_expiry(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=True), OK)
+        self.now += 30 * DAY - 1
+        self.assertEqual(self.observe(2), DENIED)
+        key = self.open_first()
+        self.assertEqual(self.browser.send("verify", key=key, **PAGE)["landing"], "located")
+        key = self.open_first()
+        self.now += 1
+        self.assertEqual(self.browser.send("verify", key=key, **PAGE), DENIED)
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=False), OK)
+        self.assertEqual(self.search()["cards"], [])
+
+    def test_rebuild_after_a_long_idle_period_cannot_revive_expired_material(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        self.now += 30 * DAY
+        self.assertEqual(self.browser.send("rebuild", view=FULL), OK)
+        # Look before any search, so cleanup on search cannot make this pass.
+        self.assertEqual(self.svc.memory.count(ALPHA), 0)
+        self.now = NOW
+        self.assertEqual(self.search()["cards"], [])
+
+    def test_status_does_not_extend_view_or_opening_lifetime(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        session = self.svc.sessions[self.browser.connection]
+        revision = self.browser.send("status")["revision"]
+        with patch("onceseen.service.time.monotonic", return_value=100):
+            response = self.browser.send("search", view=FULL, query="记忆", period="all")
+            self.assertEqual(response["ttlMs"], 120_000)
+            key = response["result"]["cards"][0]["key"]
+        with patch("onceseen.service.time.monotonic", return_value=210):
+            opening = self.open_first(POPUP)
+        with patch("onceseen.service.time.monotonic", return_value=219.999):
+            self.assertEqual(self.browser.send("status")["revision"], revision)
+            self.assertIn(FULL, session.cards)
+        with patch("onceseen.service.time.monotonic", return_value=220):
+            self.assertEqual(self.browser.send("status")["revision"], revision)
+            self.assertNotIn(FULL, session.cards)
+            self.assertIn(POPUP, session.cards)
+            self.assertIn(opening, session.openings)
+            self.assertEqual(self.browser.send("open", view=FULL, key=key), DENIED)
+        with patch("onceseen.service.time.monotonic", return_value=225):
+            # An unrelated incoming frame purges all sessions, even if denied.
+            self.assertEqual(self.svc.handle("browser:unknown", {}), DENIED)
+            self.assertNotIn(opening, session.openings)
+            self.assertEqual(self.browser.send("verify", key=opening, **PAGE), DENIED)
+            empty = self.browser.send("search", view=FULL, query="量子传感器", period="all")
+            self.assertEqual(empty["ttlMs"], 120_000)
+            self.assertEqual(empty["result"]["cards"], [])
+
+    def test_event_expiry_invalidates_unexpired_tickets_and_advances_revision_once(self):
+        self.pair()
+        self.grant(BETA, "d" * 32)
+        self.assertEqual(self.observe(), OK)
+        self.now += DAY
+        self.assertEqual(self.observe(2, OTHER), OK)
+        self.now = NOW + 30 * DAY - 1
+        key = self.search()["cards"][0]["key"]
+        opening = self.open_first(POPUP)
+        previous = self.browser.send("status")["revision"]
+        self.now += 1
+        current = self.browser.send("status")["revision"]
+        self.assertGreater(current, previous)
+        session = self.svc.sessions[self.browser.connection]
+        self.assertEqual(session.cards, {})
+        self.assertEqual(session.openings, {})
+        self.assertEqual(self.browser.send("open", view=FULL, key=key), DENIED)
+        self.assertEqual(self.browser.send("verify", key=opening, **PAGE), DENIED)
+        self.assertEqual(self.browser.send("status")["revision"], current)
+        self.restart()
+        self.now -= 1
+        self.assertEqual(self.browser.send("status")["revision"], current)
+        self.assertEqual(self.search()["cards"], [])
+        self.assertEqual(self.search("灰鹭五八")["cards"][0]["url"], OTHER["url"])
+
+    def test_failed_expiry_is_retried_with_original_cutoff_after_clock_rollback(self):
+        self.pair()
+        self.grant(BETA, "d" * 32)
+        self.assertEqual(self.observe(), OK)
+        self.now += DAY
+        self.assertEqual(self.observe(2, OTHER), OK)
+        self.now = NOW + 30 * DAY - 1
+        self.open_first()
+        self.now += 1
+        with patch.object(self.svc.memory, "forget", side_effect=sqlite3.OperationalError("full")):
+            self.assertEqual(self.browser.send("status"), STORAGE)
+            self.assertFalse(self.svc.sessions[self.browser.connection].openings)
+        self.now = NOW + 2 * DAY
+        self.restart()
+        self.assertEqual(self.search()["cards"], [])
+        self.assertEqual(self.search("灰鹭五八")["cards"][0]["url"], OTHER["url"])

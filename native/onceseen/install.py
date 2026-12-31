@@ -1,0 +1,360 @@
+"""Per-user installation for the Windows synthetic lab. No registry writes on import."""
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import winreg
+from contextlib import ExitStack, contextmanager
+
+import pythoncom
+import win32api
+import win32con
+from win32com.shell import shell, shellcon
+
+from . import HOST_NAME, ORIGIN
+
+PRODUCT = "OnceSeen-RecallLab"
+TITLE = "曾见 · OnceSeen 合成试验"
+EXE = "OnceSeen.exe"
+MANIFEST = HOST_NAME + ".json"
+RECEIPT = "install.json"
+SHORTCUTS = {"曾见 · 合成试验维护.lnk": "--maintain", "卸载曾见 · 合成试验.lnk": "--uninstall"}
+HOST_KEYS = tuple(
+    rf"Software\{vendor}\NativeMessagingHosts\{HOST_NAME}"
+    for vendor in (r"Google\Chrome", "Chromium")
+)
+
+
+def _parents(key):
+    parts = key.split("\\")
+    return ["\\".join(parts[:i]) for i in range(2, len(parts))]
+
+
+class _Registry:
+    """Claim only newly created HKCU keys. Never shadow an existing machine host."""
+
+    @staticmethod
+    def occupied(key):
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+                try:
+                    with winreg.OpenKey(hive, key, 0, winreg.KEY_READ | view):
+                        return True
+                except FileNotFoundError:
+                    pass
+        return False
+
+    @staticmethod
+    def create(key):
+        handle, disposition = win32api.RegCreateKeyEx(
+            win32con.HKEY_CURRENT_USER, key, samDesired=win32con.KEY_READ
+        )
+        handle.Close()
+        return disposition == 1  # REG_CREATED_NEW_KEY
+
+    @staticmethod
+    def publish(key, path):
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as handle:
+            winreg.SetValueEx(handle, "", 0, winreg.REG_SZ, str(path))
+
+    @staticmethod
+    def release(key, path):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_READ) as handle:
+                subkeys, values, _ = winreg.QueryInfoKey(handle)
+                if subkeys or values:
+                    if key not in HOST_KEYS:
+                        return  # A shared parent is no longer empty.
+                    if subkeys or values != 1 or winreg.EnumValue(handle, 0) != ("", str(path), winreg.REG_SZ):
+                        raise FileExistsError("宿主注册已改变，保留原项。")
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+        except FileNotFoundError:
+            pass
+
+
+def _release(keys, manifest):
+    # One changed key must not strand the other browser's temporary registration.
+    allowed = {p for k in HOST_KEYS for p in [*_parents(k), k]}
+    if not all(key in allowed for key in keys):
+        raise ValueError("未知的注册位置。")
+    errors = []
+    for key in reversed(keys):
+        try:
+            _Registry.release(key, manifest)
+        except Exception as exc:
+            errors.append(exc)
+    if errors:
+        raise errors[0]
+
+
+def _register(exe, manifest, origin):
+    exe = Path(exe).resolve(strict=True)
+    if not exe.is_file() or exe.name != EXE or origin != ORIGIN:
+        raise ValueError("宿主或扩展身份不符。")
+    if any(_Registry.occupied(key) for key in HOST_KEYS):
+        raise FileExistsError("已有同名宿主。")
+    created = []
+    stream = manifest.open("x", encoding="utf-8")
+    try:
+        with stream:
+            json.dump({"name": HOST_NAME, "description": TITLE, "path": str(exe),
+                       "type": "stdio", "allowed_origins": [origin]}, stream)
+        for key in HOST_KEYS:
+            for parent in _parents(key):
+                if _Registry.create(parent):
+                    created.append(parent)
+            if not _Registry.create(key):
+                raise FileExistsError("已有同名宿主。")
+            created.append(key)
+            _Registry.publish(key, manifest)
+        return created
+    except BaseException:
+        _release(created, manifest)
+        manifest.unlink(missing_ok=True)
+        raise
+
+
+@contextmanager
+def temporary_registration(exe_path, origin=ORIGIN):
+    """For a dedicated test profile. Close the browser before leaving this scope."""
+    with tempfile.TemporaryDirectory(prefix="OnceSeen-RecallLab-") as directory:
+        manifest = Path(directory) / MANIFEST
+        keys = _register(exe_path, manifest, origin)
+        try:
+            yield manifest
+        finally:
+            _release(keys, manifest)
+
+
+def _locations():
+    local = Path(shell.SHGetFolderPath(0, shellcon.CSIDL_LOCAL_APPDATA, None, 0))
+    programs = Path(shell.SHGetFolderPath(0, shellcon.CSIDL_PROGRAMS, None, 0))
+    return local / "Programs" / PRODUCT, programs / PRODUCT
+
+
+def _shortcut(target, arguments, destination):
+    link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER,
+                                      shell.IID_IShellLink)
+    link.SetPath(str(target))
+    link.SetWorkingDirectory(str(target.parent))
+    link.SetArguments(arguments)
+    link.QueryInterface(pythoncom.IID_IPersistFile).Save(str(destination), 0)
+
+
+def _digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _check_path(path):
+    if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("不处理链接或重解析点。")
+
+
+def _files(root):
+    _check_path(root)
+    for entry in root.iterdir():
+        _check_path(entry)
+        if entry.is_dir():
+            yield from _files(entry)
+        else:
+            yield entry
+
+
+def _check_bundle(source):
+    if (source / "_internal" / "lab.flag").exists():
+        raise ValueError("自动化测试包不可安装。")
+    for path in (source / EXE, source / "_internal", source / "extension",
+                 source / "extension" / "manifest.json"):
+        _check_path(path)
+    manifest = json.loads((source / "extension" / "manifest.json").read_text("utf-8"))
+    public_key = base64.b64decode(manifest["key"], validate=True)
+    # An unpacked extension needs the same stable identity after copying.
+    extension_id = "".join(chr(97 + int(c, 16)) for c in hashlib.sha256(public_key).hexdigest()[:32])
+    if f"chrome-extension://{extension_id}/" != ORIGIN:
+        raise ValueError("包内扩展身份不符。")
+
+
+def _install(source, target, menu):
+    _check_bundle(source)
+    if os.path.lexists(target) or os.path.lexists(menu):
+        raise FileExistsError("已有安装或快捷方式。")
+    manifest = target / MANIFEST
+    installed = [manifest]
+    with ExitStack() as undo:
+        target.mkdir(parents=True, exist_ok=False)
+        undo.callback(target.rmdir)
+        menu.mkdir(exist_ok=False)
+        undo.callback(menu.rmdir)
+
+        def copy(entry):
+            dest = target / entry.relative_to(source)
+            directories = dest.relative_to(target).parts[:-1]
+            folder = target
+            for name in directories:
+                folder /= name
+                if not folder.exists():
+                    folder.mkdir()
+                    undo.callback(folder.rmdir)
+                _check_path(folder)
+            with entry.open("rb") as src, dest.open("xb") as out:
+                undo.callback(dest.unlink, missing_ok=True)
+                shutil.copyfileobj(src, out)
+            installed.append(dest)
+
+        copy(source / EXE)
+        for name in ("_internal", "extension"):
+            # Do not copy arbitrary files from the download directory or follow links.
+            for entry in _files(source / name):
+                copy(entry)
+        for name, argument in SHORTCUTS.items():
+            _shortcut(target / EXE, argument, menu / name)
+            undo.callback((menu / name).unlink, missing_ok=True)
+        keys = _register(target / EXE, manifest, ORIGIN)
+        undo.callback(manifest.unlink, missing_ok=True)
+        undo.callback(_release, keys, manifest)
+        receipt = {
+            "keys": keys,
+            "links": {name: _digest(menu / name) for name in SHORTCUTS},
+            "files": {str(p.relative_to(target)): _digest(p) for p in installed},
+        }
+        with (target / RECEIPT).open("x", encoding="utf-8") as out:
+            undo.callback((target / RECEIPT).unlink, missing_ok=True)
+            json.dump(receipt, out)
+        undo.pop_all()
+
+
+def _message(text, confirm=False):
+    flags = (win32con.MB_YESNO | win32con.MB_DEFBUTTON2) if confirm else win32con.MB_OK
+    return win32api.MessageBox(0, text, TITLE, flags) == win32con.IDYES
+
+
+def install_ui():
+    try:
+        target, menu = _locations()
+        if not _message("仅供合成文章试验。为当前用户安装本机程序并登记 Chrome 和 Chromium 宿主？"
+                        "\n不会更改浏览器设置。扩展需要另行加载。", True):
+            return 0
+        _install(Path(sys.executable).parent, target, menu)
+        _message("本机程序已安装。请只在独立的 Chrome 测试配置文件中启用开发者模式，"
+                 "点击「加载已解压的扩展程序」并选择以下文件夹。\n\n" + str(target / "extension") +
+                 "\n\n维护和卸载入口已加入开始菜单。")
+        return 0
+    except FileExistsError:
+        _message("检测到已有目录、快捷方式或同名宿主。请核对原安装，不支持覆盖升级。")
+    except Exception:
+        _message("安装未完成，请核对目录权限、扩展身份与安装包。自动化测试包不可安装。")
+    return 1
+
+
+# Windows locks the running executable and its DLLs. A fixed, non-interactive
+# helper waits for this process. No paths are interpolated into commands. It
+# walks only the checked receipt, never recursively deletes an installation.
+_FINISH = r"""
+$ErrorActionPreference = 'Stop'
+$root = $env:ONCESEEN_REMOVE_ROOT
+$receipt = Join-Path $root 'install.json'
+try {
+    if ($env:ONCESEEN_REMOVE_PID) {
+        Wait-Process -Id ([int]$env:ONCESEEN_REMOVE_PID) -ErrorAction SilentlyContinue
+    }
+    if ((Split-Path -Leaf $root) -ne 'OnceSeen-RecallLab') { throw 'root' }
+    function Confirm-InstallPath($item) {
+        if ((Get-Item -LiteralPath $item -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'linked path'
+        }
+    }
+    function Get-InstallDigest($item) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $stream = [IO.File]::OpenRead($item)
+        try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+        finally { $stream.Dispose(); $sha.Dispose() }
+    }
+    Confirm-InstallPath $root
+    Confirm-InstallPath $receipt
+    if ((Get-InstallDigest $receipt) -ne $env:ONCESEEN_REMOVE_HASH) { throw 'receipt' }
+    $files = (Get-Content -LiteralPath $receipt -Raw -Encoding UTF8 | ConvertFrom-Json).files
+    $dirs = @{}
+    $paths = foreach ($file in $files.PSObject.Properties) {
+        $path = [IO.Path]::GetFullPath((Join-Path $root $file.Name))
+        if (!$path.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'scope' }
+        $dir = Split-Path -Parent $path
+        while ($dir -ne $root) {
+            Confirm-InstallPath $dir
+            $dirs[$dir] = $true
+            $dir = Split-Path -Parent $dir
+        }
+        Confirm-InstallPath $path
+        if ((Get-InstallDigest $path) -ne $file.Value) { throw 'changed' }
+        $path
+    }
+    foreach ($path in $paths) { Remove-Item -LiteralPath $path -Force }
+    foreach ($dir in ($dirs.Keys | Sort-Object Length -Descending)) { [IO.Directory]::Delete($dir) }
+    Remove-Item -LiteralPath $receipt
+    [IO.Directory]::Delete($root)
+} catch {
+    if ($env:ONCESEEN_REMOVE_PID) {
+        (New-Object -ComObject WScript.Shell).Popup('部分程序文件未移除。请关闭浏览器并检查试验程序目录。', 0, 'OnceSeen', 48)
+    }
+    exit 1
+}
+"""
+
+
+def _finish(target, digest, pid):
+    system = Path(win32api.GetSystemDirectory())
+    powershell = system / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    return subprocess.Popen(
+        [str(powershell), "-NoProfile", "-NonInteractive", "-Command", _FINISH],
+        cwd=system, creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env={**os.environ, "ONCESEEN_REMOVE_ROOT": str(target),
+             "ONCESEEN_REMOVE_HASH": digest, "ONCESEEN_REMOVE_PID": str(pid)},
+    )
+
+
+def _uninstall(target, menu):
+    _check_path(target)
+    _check_path(menu)
+    receipt = target / RECEIPT
+    _check_path(receipt)
+    digest = _digest(receipt)
+    owner = json.loads(receipt.read_text("utf-8"))
+    # Build paths from our fixed locations, never from a supplied absolute path.
+    actual = {str(p.relative_to(target)): _digest(p) for p in _files(target) if p != receipt}
+    if (actual != owner["files"] or EXE not in actual or MANIFEST not in actual
+            or not all(k in owner["keys"] for k in HOST_KEYS)):
+        raise ValueError("程序目录或安装记录有变动。")
+    for name in SHORTCUTS:
+        _check_path(menu / name)
+        if _digest(menu / name) != owner["links"][name]:
+            raise ValueError("快捷方式已变动。")
+    _release(owner["keys"], target / MANIFEST)
+    for name in SHORTCUTS:
+        (menu / name).unlink()
+    if not any(menu.iterdir()):
+        menu.rmdir()
+    return _finish(target, digest, os.getpid())
+
+
+def uninstall_ui():
+    try:
+        target, menu = _locations()
+        if Path(sys.executable) != target / EXE:
+            raise ValueError("请从已安装的程序卸载。")
+        if not _message("卸载将移除试验程序、宿主注册和快捷方式。"
+                        "\n本机资料、配对设置和浏览器扩展不会自动清除。需要清除时，请先取消并从开始菜单打开试验维护。"
+                        "\n\n请先移除试验扩展，关闭浏览器并等待 10 秒。确认继续卸载？", True):
+            return 0
+        _uninstall(target, menu)
+        return 0
+    except Exception:
+        _message("卸载未完成。请检查安装目录、快捷方式和宿主注册是否变化。不会覆盖其他安装。")
+        return 1
