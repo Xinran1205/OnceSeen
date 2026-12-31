@@ -17,6 +17,8 @@ export type State = {
   current?: string
   notice?: string
   error?: string
+  repair?: boolean
+  expired?: boolean
   busy?: boolean
   pairCode?: string
   result?: {
@@ -42,24 +44,29 @@ export type Command =
 export function connect(render: (state: State) => void) {
   const popup = location.pathname === '/popup.html'
   let closed = false
+  let clearing = false
   const port = chrome.runtime.connect({name: 'ui'})
   let state: State = {popup,connected:false,paired:false,paused:false,sites:[]}
   function lock() {
     if (closed) return
     closed = true
-    render({popup,connected:false,paired:false,paused:false,sites:[],error:'会话已结束，请从扩展重新打开。'})
+    render({popup,connected:false,paired:false,paused:false,sites:[],error:clearing
+      ? '会话已结束。清理尚未确认完成，请到维护入口核实。' : '会话已结束。'})
     port.disconnect()
   }
   window.addEventListener('pagehide', lock, {once:true})
   port.onDisconnect.addListener(lock)
   port.onMessage.addListener((next: State) => {
-    if (!closed) render(state = next)
+    if (closed) return
+    if (next.paired && !next.busy && (next.error || next.notice)) clearing = false
+    render(state = next)
   })
   return {
     send(cmd: Command) {
       if (closed) return
+      if (cmd.type === 'forget' || cmd.type === 'revoke') clearing = true
       if (cmd.type === 'search' || cmd.type === 'forget' || cmd.type === 'revoke') {
-        render(state = {...state, busy:true, result:undefined, landing:undefined})
+        render(state = {...state, busy:true, result:undefined, landing:undefined, repair:false, expired:false})
       }
       if (cmd.type === 'grant') {
         if (!sites.includes(cmd.host)) return

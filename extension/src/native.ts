@@ -136,8 +136,13 @@ export class Native {
           void chrome.runtime.lastError
           if (port === this.port) this.close()
         })
-        const hello = await this.exchange({op:'hello',token:this.token})
-        this.paired = !!hello.paired
+        try {
+          const hello = await this.exchange({op:'hello',token:this.token})
+          this.paired = !!hello.paired
+        } catch (error) {
+          if (this.port === port) this.close()
+          throw error
+        }
       }
       return {ok:true, paired:this.paired}
     })

@@ -46,6 +46,7 @@ function fixture(t) {
   const allowed = new Set([alpha, beta])
   const sent = []
   let drop = false
+  let unavailable = false
   globalThis.chrome = {
     storage,
     permissions: { contains: async ({ origins }) => allowed.has(new URL(origins[0]).hostname) },
@@ -61,6 +62,9 @@ function fixture(t) {
               if (drop) {
                 drop = false
                 onDisconnect.fire()
+              } else if (unavailable && message.op === 'hello') {
+                unavailable = false
+                onMessage.fire({ ok:false, error:'storage' })
               } else onMessage.fire({ ok: true, paired: true })
             })
           }
@@ -70,6 +74,7 @@ function fixture(t) {
   }
   return {
     storage, allowed, sent,
+    failHandshake() { unavailable = true },
     dropReply() { drop = true },
     async worker({ restart = false } = {}) {
       if (restart) storage.session = area()
@@ -79,6 +84,21 @@ function fixture(t) {
     }
   }
 }
+
+test('库不可用时结束失败的握手，重试从新连接的序号零开始', async t => {
+  const f = fixture(t)
+  let closed = 0
+  const link = new Native(() => closed++)
+  f.failHandshake()
+  await assert.rejects(link.connect(), e => e instanceof Refused && e.message === 'storage')
+  assert.equal(closed,1)
+  assert.equal(link.port,undefined)
+  assert.equal(link.paired,false)
+  await assert.rejects(link.call('status'), Disconnected)
+  await link.connect()
+  await link.call('status')
+  assert.deepEqual(f.sent.map(({op,seq}) => [op,seq]),[['hello',0],['hello',0],['status',1]])
+})
 
 test('桥断开和后台休眠不丢失同一扩展会话，跨会话需逐站确认', async t => {
   const f = fixture(t)

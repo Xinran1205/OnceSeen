@@ -33,6 +33,10 @@ function invalidate() {
   for (const v of views) {
     v.state.result = undefined
     v.state.landing = undefined
+    v.state.expired = false
+    v.state.repair = false
+    v.state.notice = undefined
+    v.state.error = undefined
     v.state.saved = false
     post(v)
   }
@@ -66,7 +70,11 @@ function post(v:View, update:Partial<State> = {}) {
     saved:valid && !!v.tab && saved.has(v.tab),
     landing:valid && (!v.popup || landing?.host === current) ? landing?.value : undefined,
   }
-  if (!valid || (v.expires ?? 0) <= performance.now()) v.state.result = undefined
+  if (!valid) v.state.result = undefined
+  if (v.state.result && (v.expires ?? 0) <= performance.now()) {
+    v.state.result = undefined
+    v.state.expired = true
+  }
   try { v.port.postMessage(v.state) } catch { views.delete(v) }
 }
 
@@ -90,7 +98,15 @@ async function sync() {
   for (const v of views) post(v)
 }
 
-async function scripts() {
+// Startup, a permission event and a settings action can converge on the
+// same host. Re-read the registrations after the previous update settles.
+let registrations = Promise.resolve()
+function scripts() {
+  registrations = registrations.then(updateScripts, updateScripts)
+  return registrations
+}
+
+async function updateScripts() {
   const registered = await chrome.scripting.getRegisteredContentScripts()
   for (const host of sites) {
     const name = 'observe-' + host.split('.')[0]
@@ -169,7 +185,7 @@ async function act(v:View, cmd:Command) {
     v.state.result = undefined
     landing = undefined
   }
-  post(v,{busy:true,notice:undefined,error:undefined})
+  post(v,{busy:true,notice:undefined,error:undefined,expired:false,repair:false})
   const view = v.key
   try {
     if (cmd.type === 'refresh' && v.popup) return await start(v)
@@ -208,10 +224,8 @@ async function act(v:View, cmd:Command) {
         if (before !== stamp) return
         post(v,{result:reply.result})
         setTimeout(() => {
-          if (v.expires === deadline && v.state.result) {
-            post(v,{result:undefined,notice:'结果已过期，请重新查找。'})
-          }
-        },reply.ttlMs)
+          if (v.expires === deadline && v.state.result) post(v)
+        }, Math.max(0, Math.ceil(deadline - performance.now())))
       }
     } else if (cmd.type === 'open') {
       await open(v,cmd.key)
@@ -237,14 +251,21 @@ async function act(v:View, cmd:Command) {
       } else throw new Refused()
       await sync()
       await scripts()
-      post(v,{notice:cmd.type === 'grant' ? '已授权。请重新打开受支持的文章，当前页面不会补录。'
+      post(v,{notice:cmd.type === 'grant' ? status.paused
+        ? '已授权。恢复记录后请重新打开受支持的文章。'
+        : '已授权。请重新打开受支持的文章，当前页面不会补录。'
         : cmd.type === 'rebuild' ? '索引已重建。' : cmd.type === 'pause' ?
           cmd.paused ? '记录已暂停，已有文章仍可查询。' : '已恢复记录，暂停期间不会补录。'
         : '选定范围已从本机记录中清除。'})
     }
   } catch (error) {
-    post(v,{result:undefined,error:error instanceof Refused && error.message === 'storage' ?
-      '本机存储或索引异常。请检查可用空间并重建索引。' :
+    const storage = error instanceof Refused && error.message === 'storage'
+    const repair = storage && (cmd.type === 'search' || cmd.type === 'rebuild')
+    const clearing = cmd.type === 'forget' || cmd.type === 'revoke'
+    post(v,{result:undefined,repair,error:clearing ?
+      '清理尚未确认完成。请检查本机存储和连接，再从维护入口核实。' :
+      repair ? '本机索引或存储异常，暂时无法查找。请检查可用空间并重建索引。' :
+      storage ? '本机存储异常，请检查可用空间并重新连接。' :
       '操作未完成，请检查配对、站点权限和当前结果，再重新尝试。'})
   } finally {
     post(v,{busy:false,pairCode:undefined})
@@ -290,7 +311,9 @@ chrome.runtime.onConnect.addListener(port => {
     }
     await start(v)
   }
-  void startVerified().catch(() => post(v,{error:'本机程序尚未连接。'}))
+  void startVerified().catch(error => post(v,{error:
+    error instanceof Refused && error.message === 'storage' ?
+      '本机数据不可用，可能缺失、版本不符或清理未完成。请保留原文件。' : '本机程序尚未连接。'}))
 })
 
 async function foreground(tab:number,url:string,host:string) {

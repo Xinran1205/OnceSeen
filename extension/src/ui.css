@@ -162,6 +162,12 @@ header { background: #fff; border-bottom: 1px solid var(--line); }
   padding: 12px 14px; border-radius: 10px; margin-bottom: 14px;
 }
 .message svg { margin-top: 3px; }
+.recovery { align-items: center; flex-wrap: wrap; }
+.recovery p { flex: 1 1 180px; }
+.recovery svg { margin: 0; }
+.recovery button { color: var(--ink); background: #fff; }
+.pause-note { display: flex; gap: 6px; margin-top: 8px; color: #87440f; }
+.pause-note svg { margin-top: 2px; }
 .warning { color: #87440f; background: #fff1d8; }
 .summary {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
