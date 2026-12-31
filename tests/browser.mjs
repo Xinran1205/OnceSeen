@@ -3,13 +3,13 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { assertFirstDay, assertHardWeek, assertRecall, routeArticles, scenario } from './scenarios.mjs'
 
 const { chromium } = createRequire(new URL('../extension/package.json', import.meta.url))('playwright')
-const [extension, data, name, mode, profile] = process.argv.slice(2)
+const [extension, data, name, mode, profile, evidence] = process.argv.slice(2)
 const resume = mode === '--resume'
 const demo = mode === '--demo'
 const trial = {run:randomUUID(), name, fixture:2, queries:[], opens:[]}
@@ -20,6 +20,11 @@ assert.ok(extension && data && (retrieval || lifecycle || permissions ||
   ['Q00','Q01','Q02','Q09','Q12','Q17','Q17b','W02','W03'].includes(name)),
   'node tests/browser.mjs <extension dir> <test-data dir> <case>')
 const dist = resolve(extension)
+if (evidence) {
+  const path = relative(realpathSync(resolve(import.meta.dirname,'..')),realpathSync(evidence))
+  assert.ok(isAbsolute(path) || path.startsWith('..' + sep),'证据只能写到仓外临时目录')
+  assert.ok(mode === '--seed' && ['Q00','Q01','Q02','Q17','Q17b'].includes(name))
+}
 assert.ok(existsSync(join(dist, 'manifest.json')), '缺少已构建的扩展')
 assert.ok(existsSync(join(data, '.lab')), '拒绝使用没有 .lab 标记的数据目录')
 const plan = name === 'Q17b' ? scenario('Q17', { swapped: false }) :
@@ -31,7 +36,7 @@ const clock = ms => {
   renameSync(next, join(data, 'clock.txt'))
 }
 
-const shots = process.env.ONCESEEN_SHOTS
+const shots = !evidence && process.env.ONCESEEN_SHOTS
 if (shots) {
   const path = relative(resolve(import.meta.dirname, '../.local'), resolve(shots))
   assert.ok(!isAbsolute(path) && path !== '..' && !path.startsWith('..' + sep), '截图仅写入本仓 .local')
@@ -185,6 +190,7 @@ try {
 
   const first = name === 'Q00'
   const counts = new Map([['alpha.test', 0]])
+  let binding
   if (!resume) await seed()
   async function seed() {
     if (first) await visit(plan.visits[0])
@@ -195,6 +201,10 @@ try {
     for (const host of counts.keys()) {
       await grant(host)
       await expectCount(host, 0)
+    }
+    if (evidence) {
+      const {startBinding} = await import('./binding.mjs')
+      binding = await startBinding(name,plan,app,[...counts.keys()])
     }
 
     let beforeCount
@@ -212,6 +222,7 @@ try {
         counts.set(host, counts.get(host) + 1)
         // Keep the article in front until the service confirms the event.
         await expectCount(host, counts.get(host))
+        if (binding) await binding.observe(source,event)
       }
     }
     clock(plan.queryAt)
@@ -275,6 +286,7 @@ try {
   } else await checkLanding()
   assert.deepEqual(site.blocked, [])
   assert.deepEqual(errors, [], '页面脚本异常')
+  if (binding) writeFileSync(join(evidence,name + '.json'),JSON.stringify(await binding.finish()),{flag:'wx'})
   console.log(JSON.stringify(trial))
   console.log(name, mode || '', '通过')
 
@@ -406,6 +418,7 @@ try {
       if (plan.id === 'Q01' || plan.id === 'Q17') {
         assert.equal(await ui('results').getAttribute('data-period'), hard ? 'week' : 'prefer')
       }
+      if (binding) await binding.capture(cards)
       if (!hard) await capture(app, 'results')
       const beforeClick = site.opened.splice(0)
       const started = performance.now()
@@ -422,10 +435,19 @@ try {
       assert.deepEqual(hits, name === 'Q02' ? [] : [p2], '核对实际高亮段落')
       const final = { url: target.url(), p2, highlighted: hits.length === 1, status }
       assertRecall(plan, { card: cards[0], beforeClick, opened: site.opened.splice(0), final })
+      if (binding) await binding.landed(target,status)
       if (!hard) await capture(target, 'landing')
       return target
     }
 
+    if (binding && first) {
+      const cards = await search(plan.hardQuery,'week')
+      assert.equal(cards.length,0)
+      await ui('uncovered').waitFor()
+      await binding.capture(cards)
+      assert.deepEqual(site.opened,[])
+      return
+    }
     // A second lookup must not be biased by opening the first result in this round.
     if (plan.id === 'Q17') {
       await click('pause')
@@ -451,7 +473,7 @@ try {
     }
     assert.deepEqual(site.opened, [], '后续操作不应再次打开原文')
     assert.deepEqual(site.blocked, [], '意外的站点访问')
-    if (name === 'Q01') {
+    if (name === 'Q01' && !binding) {
       // In a real content-script world the sender URL is the article's, even for an
       // identically named port. A connection alone must never yield initial UI state.
       const [worker] = context.serviceWorkers()

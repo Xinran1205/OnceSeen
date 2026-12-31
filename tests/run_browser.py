@@ -34,6 +34,24 @@ def wait_for_shutdown(home):
     raise RuntimeError("test service still active")
 
 
+def retire(home, destination, identity):
+    # Windows may release the writer lock just before closing remaining handles.
+    # Only retry moving this run's own store. Never repeat a query or delete an old one.
+    for attempt in range(31):
+        if (home.resolve() != home.absolute() or not home.stat().st_ino == identity.st_ino
+                or not (home / ".lab").is_file() or destination.exists()):
+            raise RuntimeError("test collection identity changed")
+        wait_for_shutdown(home)
+        if home.stat().st_ino != identity.st_ino:
+            raise RuntimeError("test collection identity changed")
+        try:
+            home.rename(destination)
+            return
+        except PermissionError as error:
+            if attempt == 30 or error.winerror not in (5,32):
+                raise
+
+
 def exercise_recovery(bundle, home, name):
     # Chrome has exited. Only touch the synthetic database created for this run.
     wait_for_shutdown(home)
@@ -58,10 +76,11 @@ def exercise_recovery(bundle, home, name):
         raise AssertionError("confirmed cleanup made no change")
 
 
-def run_case(bundle, name, demo, check_demo):
+def run_case(bundle, name, demo, check_demo, evidence=None):
     home = bundle / "test-data"
     # A unique sandbox per replay. Never erase data from an earlier run.
     home.mkdir()
+    identity = home.stat()
     (home / ".lab").touch()
     with tempfile.TemporaryDirectory(dir=bundle, prefix="ended-") as done:
         try:
@@ -84,6 +103,8 @@ def run_case(bundle, name, demo, check_demo):
             args = ["node", "tests/browser.mjs", str(extension), str(home), name]
             mode = "--demo" if demo else "--check-demo" if check_demo else "--seed"
             args.extend([mode, str(Path(done) / "profile")])
+            if evidence:
+                args.append(str(evidence))
             subprocess.run(args, cwd=ROOT, check=True, timeout=720 if demo else 120)
             if name in ("W02", "Q12", "W01a", "W01b"):
                 if name in ("W02", "Q12"):
@@ -93,8 +114,10 @@ def run_case(bundle, name, demo, check_demo):
                 args[-2] = "--resume"
                 subprocess.run(args, cwd=ROOT, check=True, timeout=120)
         finally:
-            wait_for_shutdown(home)
-            home.rename(Path(done) / "data")
+            retire(home,Path(done) / "data",identity)
+        if evidence:
+            # Only the UI supplies evidence. Never open a database in the delivery trial.
+            return
         # The service has exited. Scan the isolated store, including any journal, before cleanup.
         markers = ["蓝杉九四七", "量子传感器"]
         if name == "Q00":
@@ -119,10 +142,12 @@ def main():
     p.add_argument("cases", nargs="*", help="One or more scenario names, default is the five smoke cases")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--all", action="store_true", help="Run the full offline browser suite")
+    mode.add_argument("--evidence", type=Path, metavar="DIRECTORY",
+                      help="Capture five synthetic replays for local review in a fresh external directory")
     mode.add_argument("--demo", action="store_true", help="Open Q01 for interaction in a temporary offline profile")
     mode.add_argument("--check-demo", action="store_true", help="Verify the demo up to its handoff, then close")
     args = p.parse_args()
-    if args.cases and (args.demo or args.check_demo or args.all):
+    if args.cases and (args.demo or args.check_demo or args.all or args.evidence):
         p.error("select explicit cases or a mode")
     if any(name not in CASES for name in args.cases):
         p.error("choose from " + ", ".join(CASES))
@@ -130,10 +155,19 @@ def main():
     bundle = ROOT / ".local" / "lab" / "OnceSeen"
     if not (bundle / "_internal" / "lab.flag").is_file():
         raise SystemExit("Run tools/build.ps1 -TestBuild first.")
+    if args.evidence:
+        dest = args.evidence.resolve()
+        if (not args.evidence.is_absolute() or dest.is_relative_to(ROOT)
+                or any((folder / ".git").exists() for folder in (dest, *dest.parents))):
+            p.error("--evidence requires an absolute directory outside source control")
+        dest.mkdir(mode=0o700, exist_ok=True)
+        if any(dest.iterdir()):
+            p.error("--evidence requires an empty directory")
+        args.evidence = dest
     with temporary_registration(bundle / "OnceSeen.exe", ORIGIN):
         for name in cases:
             print("Running", name, flush=True)
-            run_case(bundle, name, args.demo, args.check_demo)
+            run_case(bundle, name, args.demo, args.check_demo, args.evidence)
 
 
 if __name__ == "__main__":
