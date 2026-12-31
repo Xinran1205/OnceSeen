@@ -347,6 +347,13 @@ async function exercise({context,site,page,worker,started}) {
   if (seed) {
     await ui('pause-open').waitFor()
     const original = app.locator('[data-testid="card"][data-url="' + url + '"]')
+    await original.getByTestId('context').click()
+    await original.getByTestId('context-panel').waitFor()
+    assert.deepEqual(await original.getByTestId('paragraph').allTextContents(),[A1.p1,quote])
+    await original.getByTestId('history').click()
+    await original.getByTestId('history-panel').waitFor()
+    assert.equal(await original.getByTestId('reference').count(),0)
+    assert.deepEqual(site.opened,[])
     const [target] = await Promise.all([context.waitForEvent('page'),original.getByTestId('open').click()])
     await target.waitForURL(url)
     await app.locator('[data-testid="landing"][data-status="located"]').waitFor()

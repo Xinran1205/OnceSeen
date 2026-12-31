@@ -32,6 +32,7 @@ export async function setClock(data, ms) {
 
 // 业务时钟只供测试驱动设置。会话超时仍由产品的单调时钟负责。
 export function scenario(id, { swapped = true } = {}) {
+  if (id === 'Q18') return historyScenario()
   const queries = {
     Q00: '记忆',
     Q01: question,
@@ -85,6 +86,30 @@ export function scenario(id, { swapped = true } = {}) {
     query: queries[id],
     hardQuery: first ? '只看上周的记忆' : '只看上周的 Agent 长期记忆文章，有张分类图'
   }
+}
+
+// Extend Q02 with the four-source retrieval counterexample and one
+// earlier matching edition. Keep the hidden selection out of the pages.
+function historyScenario() {
+  const {pages,visits,timeZone,grantAt,queryAt} = scenario('Q02')
+  const url = n => 'https://alpha.test/articles/' + n
+  for (const version of [pages.A1,pages.A2,pages.B1]) {
+    version.p3 = '例如，错过末班车是一次具体经历。'
+  }
+  pages[31] = {url:url(31),title:'给 Agent 配长期记忆',p1:'用日志留存任务进度。'}
+  pages[32] = {url:url(32),title:'Agent 的长期记忆怎么清理',p1:'旧事件到期后重新计算。'}
+  pages[33] = {url:url(33),title:'长期记忆与 Agent 的检索',p1:'支持分词和向量方法。'}
+  pages.early = {...pages[33],p1:'图二展示词法检索。'}
+  pages.C1.p3 = '图二记录数字跨度。'
+  pages.tide = {url:url(91),title:'海边图二',p1:'潮间带观察笔记。',p2:'白鹭停在礁石上。'}
+  pages.edit = {...pages.tide,p2:'退潮后露出一片贝壳。'}
+  pages.long = {url:url(95),title:'窑址考古',p1:'泥'.repeat(2000),
+    p2:'陶轮铭文' + '纹'.repeat(1995) + '末',p3:'釉'.repeat(2000),extra:Array(17).fill('瓷'.repeat(2000))}
+  visits.push({page:31,at:at('2026-12-25T11:00:00')}, {page:32,at:at('2026-12-26T11:00:00')},
+    {page:'early',at:at('2026-12-26T16:00:00')}, {page:33,at:at('2026-12-27T11:00:00')},
+    {page:'tide',at:firstDay('07')}, {page:'edit',at:firstDay('08')},
+    {page:'tide',at:firstDay('11')}, {page:'long',at:at('2026-12-29T11:45:00')})
+  return {id:'Q18', query:question, pages, visits:visits.sort((a,b) => a.at - b.at), timeZone,grantAt,queryAt}
 }
 
 const escapeText = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')

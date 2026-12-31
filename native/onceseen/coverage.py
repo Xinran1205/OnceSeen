@@ -66,7 +66,12 @@ def clear(grant, scope, now):
         return result
     start, end = scope.get("start", 0), scope["end"]
     if start < result.get("unknownBefore", 0) <= end:
-        result.pop("unknownBefore")
+        # The boundary summarizes all earlier gaps, not just the last one.
+        # Clip it to the start of the wipe, never to a discarded pause time.
+        if start > max(grant["since"], now - _RETENTION_MS):
+            result["unknownBefore"] = start
+        else:
+            result.pop("unknownBefore")
     spans = []
     for lo, hi in grant.get("pauses", []):
         spans.extend(([lo, min(hi, start)], [max(lo, end), hi]))

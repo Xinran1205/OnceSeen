@@ -1,6 +1,7 @@
 """Synthetic in-memory cost of one permitted partition. No user store or network."""
 
 import json
+import gc
 from pathlib import Path
 import sqlite3
 from statistics import median
@@ -11,6 +12,7 @@ import tracemalloc
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "native"))
 
 from onceseen.memory import Memory, _index
+from onceseen.service import Results
 
 
 def measure(paragraph):
@@ -62,7 +64,8 @@ def measure_versions(paragraph):
     memory = Memory(":memory:")
 
     def search():
-        result = memory.search(hosts=[host], query="记忆", period="all", now=5)
+        snapshot = []
+        result = memory.search(hosts=[host], query="记忆", period="all", now=5, snapshot=snapshot)
         cards = result["cards"]
         if len({c["url"] for c in cards}) != 3 or len(cards) != 3:
             raise AssertionError("expected three distinct sources")
@@ -70,6 +73,9 @@ def measure_versions(paragraph):
             versions = [card, *card["alternates"]]
             if card["matchCount"] != 4 or [v["at"] for v in versions] != [4, 3, 2]:
                 raise AssertionError("wrong version count or ranking")
+        session = Results(frozenset([host]), 5, memory.boundary(), dict(query="记忆"), snapshot)
+        session.present(cards, 0)
+        return session
 
     try:
         for i in range(1000):
@@ -77,18 +83,30 @@ def measure_versions(paragraph):
                 memory.remember(event=f"{i}-{version}", url=f"https://{host}/articles/{i}", at=version,
                                 title="记忆", paragraphs=[paragraph[:-1] + str(version)])
         search()  # Warm the index checks. Do not time tracing overhead.
-        times = []
+        times, paging = [], []
         for _ in range(5):
             start = perf_counter_ns()
-            search()
+            session = search()
             times.append((perf_counter_ns() - start) / 1_000_000)
+            start = perf_counter_ns()
+            second = session.present(memory.page(session.sources, 3), 3)
+            paging.append((perf_counter_ns() - start) / 1_000_000)
+            assert second["page"] == 2 and len(session.tickets) == 9
+            del session, second
+        gc.collect()
         tracemalloc.start()
         try:
-            search()
-            peak = tracemalloc.get_traced_memory()[1]
+            session = search()
+            assert len(session.sources) == 1000 and len(session.tickets) == 9
+            gc.collect()
+            retained, peak = tracemalloc.get_traced_memory()
+            del session
+            gc.collect()
+            released = tracemalloc.get_traced_memory()[0]
         finally:
             tracemalloc.stop()
-        return {"median_ms": round(median(times), 3), "python_peak_bytes": peak}
+        return {"median_ms": round(median(times), 3), "page_ms": round(median(paging), 3),
+                "python_peak_bytes": peak, "retained_bytes": retained, "after_release_bytes": released}
     finally:
         memory.close()
 

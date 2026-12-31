@@ -1,7 +1,7 @@
-import {sites, type State} from './client'
+import {sites, type State, type Excerpt} from './client'
 
 type Grants = Record<string, string>
-export type Reply = Partial<State> & {
+export type Reply = Partial<State> & Pick<Excerpt,'context'|'history'> & {
   ok:boolean; revision?:number; index?:number; url?:string; ttlMs?:number
 }
 export const id = () => crypto.randomUUID().replaceAll('-', '')

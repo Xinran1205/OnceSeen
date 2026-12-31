@@ -1,11 +1,18 @@
 export const sites = ['alpha.test', 'beta.test']
-type Excerpt = {
+type Passage = {index:number; text:string}
+export type Excerpt = {
   key: string
   title: string
   quote: string
   titleOnly?: true
   at: number
   within: boolean
+  used?: boolean
+  context?: (Passage & {hit:boolean})[]
+  history?: {
+    at:number; title:string; relation:'earlier'|'later'|'sameTime'
+    selected?:Passage; other?:Passage
+  }[]
 }
 export type Card = Excerpt & {
   url: string
@@ -27,9 +34,14 @@ export type State = {
   repair?: boolean
   expired?: boolean
   busy?: boolean
+  reading?: boolean
+  asOf?: number
   pairCode?: string
   result?: {
     cards: Card[]
+    page?: number
+    cursor?: string
+    hasMore?: boolean
     guidance?: 'addWords' | 'shorten' | 'choosePeriod'
     ambiguous: boolean
     period: Period | 'prefer' | 'auto'
@@ -42,6 +54,7 @@ export type State = {
     restrictTo?: string
   }
   landing?: 'located' | 'changed' | 'unknown'
+  landingTarget?: {url:string; at:number; title:string; quote:string; version?:number}
   visit?: 'checking' | 'saved' | 'skipped' | 'unconfirmed' | 'outside' | 'verification'
 }
 export type Command =
@@ -50,7 +63,16 @@ export type Command =
   | {type:'grant'|'revoke'|'prepare';host:string}
   | {type:'pause';paused:boolean}
   | {type:'open';key:string}
+  | {type:'page';cursor:string;direction:'next'|'previous'}
+  | {type:'context'|'history';key:string}
+  | {type:'dismiss'}
   | {type:'forget';host?:string;start?:number;end?:number}
+
+export function findExcerpt(result:State['result'], key:string) {
+  const source = result?.cards.find(c => c.key === key || c.alternates?.some(a => a.key === key))
+  const selected = source?.key === key ? source : source?.alternates?.find(a => a.key === key)
+  return {source,selected}
+}
 
 export function connect(render: (state: State) => void) {
   const popup = location.pathname === '/popup.html'
@@ -87,8 +109,15 @@ export function connect(render: (state: State) => void) {
     send(cmd: Command) {
       if (closed) return
       if (cmd.type === 'forget' || cmd.type === 'revoke') clearing = true
-      if (cmd.type === 'search' || cmd.type === 'forget' || cmd.type === 'revoke') {
-        render(state = {...state, busy:true, result:undefined, landing:undefined, repair:false, expired:false})
+      if (cmd.type === 'context' || cmd.type === 'history') {
+        const {selected} = findExcerpt(state.result,cmd.key)
+        if (!selected) return
+        delete selected[cmd.type]
+        render(state = {...state,busy:true,reading:true})
+      }
+      if (cmd.type === 'search' || cmd.type === 'dismiss' || cmd.type === 'forget' || cmd.type === 'revoke') {
+        render(state = {...state, busy:cmd.type !== 'dismiss', reading:false,
+          result:undefined, landing:undefined, landingTarget:undefined, repair:false, expired:false})
       }
       if (cmd.type === 'grant') {
         if (!sites.includes(cmd.host)) return

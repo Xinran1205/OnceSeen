@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import HOSTS, coverage
-from .memory import ARTICLE, InvalidSource, Memory, _RETENTION_MS
+from .memory import ARTICLE, PAGE_SIZE, InvalidSource, Memory, _RETENTION_MS, context
 
 _ID = re.compile(r"[a-f0-9]{32,64}")
 _TTL = 120
@@ -76,6 +76,51 @@ def _load_state(db):
         return state
     except (ValueError, TypeError, KeyError, RecursionError):
         raise sqlite3.DatabaseError("invalid access state") from None
+
+
+@dataclass
+class Results:
+    hosts: frozenset
+    now: int
+    boundary: tuple
+    criteria: dict
+    sources: list
+    tickets: dict = field(default_factory=dict)
+    used: set = field(default_factory=set)
+    offset: int = 0
+    cursor: str = ""
+
+    def present(self, cards, offset):
+        # Only the visible page has keys. Keep just the observation reference
+        # behind each key; fetch the text again for inspection or handoff.
+        self.tickets.clear()
+        self.offset = offset
+        self.cursor = secrets.token_hex(16)
+
+        def excerpt(card):
+            key = secrets.token_hex(16)
+            parts = card.pop("paragraphs")
+            title = card.pop("title")
+            self.tickets[key] = card
+            quote = title if card.get("titleOnly") else parts[card["index"]]
+            item = dict(key=key, title=title, at=card["at"], quote=quote, within=card["within"])
+            if card.get("titleOnly"):
+                item["titleOnly"] = True
+            if card["event"] in self.used:
+                item["used"] = True
+            return item
+
+        public = []
+        for card in cards:
+            others = card.pop("alternates", [])
+            item = dict(url=card["url"], **excerpt(card))
+            if others:
+                item.update(matchCount=card["matchCount"], alternates=[excerpt(v) for v in others])
+            public.append(item)
+        top = self.sources[offset:offset + 2]
+        ambiguous = len(top) == 2 and top[0].rank[:2] == top[1].rank[:2]
+        return dict(self.criteria, cards=public, ambiguous=ambiguous, page=offset // PAGE_SIZE + 1, cursor=self.cursor,
+                    hasMore=offset + PAGE_SIZE < len(self.sources))
 
 
 @dataclass
@@ -243,6 +288,7 @@ class Service:
             return self._pair(connection, session, op)
         require(self.state["pair"] and hmac.compare_digest(session.identity, self.state["pair"]))
         require(op in ("status", "bind", "release", "observe", "verify", "grant", "search",
+                       "page", "context", "history", "dismiss",
                        "open", "pause", "rebuild", "forget") and isinstance(m["proof"], dict))
         for host, epoch in m.get("removed", {}).items():
             grants = self.state["grants"]
@@ -272,7 +318,7 @@ class Service:
             self._change()
             return {}
         if op == "status":
-            return dict(revision=self.state["revision"], paused=self.state["paused"],
+            return dict(revision=self.state["revision"], paused=self.state["paused"], asOf=now,
                         sites=[dict(host=h, enabled=h in active,
                                     **({"since": active[h]["since"], "count": self.memory.count(h)}
                                        if h in active else {})) for h in HOSTS])
@@ -309,6 +355,9 @@ class Service:
         view = m["view"]
         scope = session.scopes[view]
         allowed = [h for h in active if scope in (h, "*")]
+        if op == "dismiss":
+            session.cards.pop(view, None)
+            return {}
         if op == "grant":
             host = m["host"]
             require(host in HOSTS and scope in (host, "*") and _ID.fullmatch(m["epoch"]))
@@ -328,44 +377,49 @@ class Service:
                 require(scope == "*" and m["restrictTo"] in allowed)
                 allowed = [m["restrictTo"]]
             query = text(m["query"], 160)
-            result = self.memory.search(hosts=allowed, query=query, period=m["period"], now=now)
+            sources = []
+            boundary = self.memory.boundary()
+            result = self.memory.search(hosts=allowed, query=query, period=m["period"], now=now,
+                                        snapshot=sources)
             if "restrictTo" in m:
                 result["restrictTo"] = m["restrictTo"]
-            cards = {}
-            public = []
-
-            def excerpt(card):
-                key = secrets.token_hex(16)
-                cards[key] = card
-                quote = card["title"] if card.get("titleOnly") else card["paragraphs"][card["index"]]
-                entry = dict(key=key, title=card["title"], at=card["at"], quote=quote, within=card["within"])
-                if card.get("titleOnly"):
-                    entry["titleOnly"] = True
-                return entry
-
-            for card in result["cards"]:
-                # Every version has its own single-use ticket. Only the primary
-                # excerpt carries the common URL across the bridge.
-                others = card.pop("alternates", [])
-                item = dict(url=card["url"], **excerpt(card))
-                if others:
-                    item.update(matchCount=card["matchCount"], alternates=[excerpt(v) for v in others])
-                public.append(item)
-            session.cards[view] = time.monotonic() + _TTL, cards
-            result.update(cards=public, query=query)
+            result["query"] = query
             coverage.describe(result, {h: active[h] for h in allowed}, now)
             # Coverage is independent of the search words. A visit in the
             # window disproves a total gap, even at a shared millisecond.
             if result["uncovered"] and any(self.memory.observed_during(
                     host, result["start"], min(now + 1, result["end"])) for host in allowed):
                 result["uncovered"] = False
-            return {"result": result, "ttlMs": _TTL * 1000}
-        if op == "open":
-            deadline, cards = session.cards[view]
+            cards = result.pop("cards")
+            results = Results(frozenset(allowed), now, boundary, result, sources)
+            session.cards[view] = time.monotonic() + _TTL, results
+            return dict(result=results.present(cards, 0), ttlMs=_TTL * 1000, revision=self.state["revision"])
+        if op in ("page", "context", "history", "open"):
+            deadline, results = session.cards[view]
+            if (time.monotonic() >= deadline or not results.hosts.issubset(allowed)
+                    or now < results.now or self.memory.boundary()[0] != results.boundary[0]):
+                session.cards.pop(view)
+                raise ValueError("stale query")
+            fields = {"cursor", "direction"} if op == "page" else {"key"}
+            require(m.keys() <= {"v", "seq", "op", "view", "proof", "removed"} | fields)
+            revision = self.state["revision"]
+            if op == "page":
+                require(m["cursor"] == results.cursor)
+                offset = results.offset + {"next": PAGE_SIZE, "previous": -PAGE_SIZE}[m["direction"]]
+                require(0 <= offset < len(results.sources))
+                cards = self.memory.page(results.sources, offset)
+                require(time.monotonic() < deadline)
+                return dict(result=results.present(cards, offset), revision=revision)
             key = m["key"]
-            card = cards.pop(key)
-            require(time.monotonic() < deadline and ARTICLE.fullmatch(card["url"])[1] in allowed)
-            require(self.memory.valid(card["event"]))
+            card = results.tickets[key].copy()
+            version = self.memory.read(card)
+            if op != "open":
+                evidence = (context(card, results.criteria["query"]) if op == "context" else
+                            self.memory.history(card, version, results.criteria, results.now, results.boundary[1]))
+                require(time.monotonic() < deadline)
+                return {op: evidence, "revision": revision}
+            require(card["event"] not in results.used and time.monotonic() < deadline)
+            results.used.add(card["event"])
             session.openings.clear()
             session.openings[key] = time.monotonic() + 15, card
             return {"url": card["url"]}

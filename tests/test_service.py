@@ -359,6 +359,203 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.browser.send("rebuild", view=FULL), OK)
         self.assertEqual(self.search()["cards"][0]["url"], PAGE["url"])
 
+    def fill_sources(self, count=7):
+        for number in range(1, count + 1):
+            self.now += 1
+            page = dict(PAGE, url=f"https://alpha.test/articles/{number}")
+            self.assertEqual(self.observe(number, page), OK)
+
+    def page(self, result, direction="next", view=FULL, **extra):
+        return self.browser.send("page", cursor=result["cursor"], direction=direction, view=view, **extra)
+
+    def test_frozen_pages_distinct_sources_single_use_and_active_view(self):
+        self.pair()
+        self.fill_sources()
+        first = self.search()
+        self.assertTrue(first["hasMore"])
+        used, stale, _ = first["cards"]
+        self.assertEqual(self.browser.send("open", key=used["key"], view=FULL)["url"], used["url"])
+        self.assertEqual(self.page(first, "previous"), DENIED)
+        self.assertEqual(self.page(first, "skip"), DENIED)
+        self.assertEqual(self.page(first, view=POPUP), DENIED)
+        self.assertEqual(self.page(first, restrictTo=BETA), DENIED)
+        self.assertEqual(self.observe(8, dict(PAGE, url="https://alpha.test/articles/8")), OK)
+        self.assertEqual(self.observe(9, dict(PAGE, url=used["url"], title="后来改题")), OK)
+        second = self.page(first)["result"]
+        self.assertEqual(self.page(first), DENIED)
+        for op in ("open", "history", "context"):
+            self.assertEqual(self.browser.send(op, view=FULL, key=stale["key"]), DENIED)
+        third = self.page(second)["result"]
+        self.assertEqual([p["page"] for p in (first, second, third)], [1, 2, 3])
+        self.assertFalse(third["hasMore"])
+        self.assertEqual(self.page(third), DENIED)
+        self.assertEqual([c["url"].split("/")[-1] for p in (first, second, third) for c in p["cards"]],
+                         list("7654321"))
+        back = self.page(self.page(third, "previous")["result"], "previous")["result"]
+        card = back["cards"][0]
+        self.assertTrue(card["used"])
+        self.assertEqual(self.browser.send("open", key=card["key"], view=FULL), DENIED)
+        self.assertEqual(self.browser.send("history", key=card["key"], view=FULL)["history"], [])
+        self.assertNotIn("alternates", card)
+        self.assertEqual(self.browser.send("open", key=stale["key"], view=FULL), DENIED)
+        self.assertEqual(self.browser.send("open", key=back["cards"][1]["key"], view=FULL)["url"], stale["url"])
+        self.assertTrue(self.search()["cards"][1]["alternates"])
+        self.assertEqual(self.page(back), DENIED)
+
+    def test_no_more_hint_across_week_or_site_and_no_foreign_evidence(self):
+        self.now -= 5 * DAY
+        self.pair()
+        self.grant(BETA, "d" * 32)
+        self.fill_sources(3)
+        self.assertEqual(self.observe(4, dict(PAGE, title="旧版", url="https://alpha.test/articles/1")), OK)
+        self.assertEqual(self.observe(5, dict(OTHER, paragraphs=["记忆 灰鹭五八"])), OK)
+        self.now = NOW
+        self.assertEqual(self.observe(6), OK)
+        full = self.search(period="week")
+        popup = self.search(period="week", view=POPUP)
+        self.assertTrue(full["hasMore"])
+        self.assertFalse(popup["hasMore"])
+        self.assertEqual(len(popup["cards"]), 3)
+        same_url = next(c for c in popup["cards"] if c["url"].endswith("/1"))
+        self.assertEqual(same_url["matchCount"], 2)
+        self.assertEqual(self.page(full, view=POPUP), DENIED)
+        self.assertEqual(self.page(popup, view=POPUP), DENIED)
+        foreign = next(c for c in full["cards"] if c["url"] == OTHER["url"])
+        for op in ("history", "context"):
+            self.assertEqual(self.browser.send(op, key=foreign["key"], view=POPUP), DENIED)
+            self.assertEqual(self.browser.send(op, key=popup["cards"][0]["key"], view=POPUP,
+                                               url=OTHER["url"]), DENIED)
+        self.assertEqual(self.page(full, proof={ALPHA: self.browser.proof[ALPHA]}), DENIED)
+        self.assertEqual(self.page(full), DENIED)
+        self.assertEqual(self.browser.send("search", view=FULL, query="记忆", period="week",
+                                           restrictTo=ALPHA)["result"]["hasMore"], False)
+
+    def test_history_does_not_follow_a_corrupt_url_into_a_locked_partition(self):
+        self.pair()
+        self.grant(BETA, "d" * 32)
+        self.assertEqual(self.observe(), OK)
+        self.assertEqual(self.observe(2, OTHER), OK)
+        self.assertEqual(self.search("灰鹭五八")["cards"][0]["url"], OTHER["url"])
+        self.browser.proof.pop(BETA)
+        with self.svc.memory._db as db:
+            db.execute("UPDATE versions SET url=? WHERE host=?", (PAGE["url"], BETA))
+        card, = self.search(view=POPUP)["cards"]
+        self.assertEqual(self.browser.send("history", key=card["key"], view=POPUP)["history"], [])
+
+    def test_context_keeps_whole_quotes_with_only_their_own_neighbours(self):
+        self.pair()
+        parts = ["首段时钟", "段二", "不应出现", "段四", "当时图注", "段六", "段七", "末段铃声"]
+        self.assertEqual(self.observe(1, dict(PAGE, paragraphs=parts)), OK)
+        for query, hits, positions in [("首段时钟", [0], [0, 1]), ("末段铃声", [7], [6, 7]),
+                                       ("“首段时钟” “当时图注” “末段铃声”", [0, 4, 7], [0, 1, 3, 4, 5, 6, 7]),
+                                       (PAGE["title"], [], [])]:
+            card, = self.search(query)["cards"]
+            self.assertNotIn("context", card)
+            expected = [dict(index=i, hit=i in hits, text=parts[i]) for i in positions]
+            self.assertEqual(self.browser.send("context", key=card["key"], view=FULL)["context"], expected)
+            self.assertEqual(self.browser.send("open", key=card["key"], view=FULL)["url"], PAGE["url"])
+        self.assertEqual(self.svc.memory.count(ALPHA), 1)
+        mixed = dict(PAGE, title="甲站指南 乙站指南", paragraphs=["前言", "丙站指南"])
+        self.assertEqual(self.observe(2, mixed), OK)
+        card, = self.search("“甲站指南” “乙站指南” “丙站指南”")["cards"]
+        self.assertEqual(card["quote"], "丙站指南")
+        self.assertEqual(self.browser.send("context", key=card["key"], view=FULL)["context"][1],
+                         dict(index=1, hit=True, text="丙站指南"))
+
+    def test_history_respects_time_and_distinct_text_on_both_sides_of_a_visit(self):
+        self.now -= 5 * DAY
+        self.pair()
+        old = self.now
+        self.assertEqual(self.observe(), OK)
+        self.now = NOW
+        edit = dict(PAGE, paragraphs=[PAGE["paragraphs"][0], "改为短期缓存。"])
+        self.assertEqual(self.observe(2, edit), OK)
+
+        def history(card):
+            return self.browser.send("history", key=card["key"], view=FULL)["history"]
+
+        self.assertEqual(history(self.search("长期记忆", period="week")["cards"][0]), [])
+        self.assertEqual(self.search("“长期记忆” “短期缓存”")["cards"], [])
+        only, = self.search("长期记忆")["cards"]
+        self.assertNotIn("alternates", only)
+        reference, = history(only)
+        self.assertEqual(reference, dict(at=NOW, title=PAGE["title"], relation="later",
+                                         selected=dict(index=1, text=PAGE["paragraphs"][1]),
+                                         other=dict(index=1, text=edit["paragraphs"][1])))
+        self.now += 1
+        self.assertEqual(self.observe(3, edit), OK)
+        self.now += 1
+        self.assertEqual(self.observe(4), OK)
+        match, = self.search("Agent")["cards"]
+        self.assertEqual(match["at"], NOW + 2)
+        alternate, = match["alternates"]
+        self.assertEqual(alternate["at"], NOW + 1)
+        self.assertEqual(history(match), [dict(reference, at=NOW + 1, relation="earlier")])
+        refs = history(alternate)
+        self.assertEqual([(r["relation"], r["at"]) for r in refs], [("earlier", old), ("later", NOW + 2)])
+        self.assertTrue(all(r["other"]["text"] == PAGE["paragraphs"][1] for r in refs))
+        self.assertEqual(self.observe(5, dict(PAGE, title="同刻异题")), OK)
+        tied = history(self.search("同刻异题")["cards"][0])
+        self.assertTrue(any(r == dict(at=NOW + 2, title=PAGE["title"], relation="sameTime") for r in tied))
+
+    def test_inspection_does_not_renew_tickets_and_invalidations_are_final(self):
+        self.pair()
+        self.grant(BETA, "d" * 32)
+        self.fill_sources(5)
+        self.assertEqual(self.observe(8, dict(PAGE, title="前一稿")), OK)
+        self.now += 1
+        self.assertEqual(self.observe(6), OK)
+        self.now += DAY
+        self.assertEqual(self.observe(7, OTHER), OK)
+
+        def inspect():
+            result = self.search()
+            key = result["cards"][0]["key"]
+            self.assertTrue(result["hasMore"])
+            for op in ("context", "history"):
+                self.assertTrue(self.browser.send(op, key=key, view=FULL)[op])
+            return result, key
+
+        def denied(result, key):
+            self.assertEqual(self.page(result), DENIED)
+            for op in ("context", "history", "open"):
+                self.assertEqual(self.browser.send(op, key=key, view=FULL), DENIED)
+
+        with patch("onceseen.service.time.monotonic", return_value=100):
+            result, key = inspect()
+        with patch("onceseen.service.time.monotonic", return_value=219):
+            self.assertTrue(self.browser.send("history", key=key, view=FULL)["history"])
+            result = self.page(result)["result"]
+            key = result["cards"][0]["key"]
+        with patch("onceseen.service.time.monotonic", return_value=220):
+            denied(result, key)
+        for action in ("dismiss", "restart", "change", "forget", "expire", "revoke"):
+            with self.subTest(action=action):
+                result, key = inspect()
+                if action == "dismiss":
+                    self.assertEqual(self.browser.send(action, view=FULL), OK)
+                elif action == "restart":
+                    self.browser.disconnect()
+                    self.restart()
+                elif action == "change":
+                    self.assertTrue(self.search("灰鹭五八")["cards"])
+                elif action == "forget":
+                    self.assertEqual(self.browser.send("forget", view=FULL, start=NOW + 1, end=NOW + 2), OK)
+                elif action == "expire":
+                    self.now = NOW + 30 * DAY + 6
+                else:
+                    self.browser.send("status", removed={ALPHA: self.browser.proof.pop(ALPHA)})
+                    self.grant(epoch="e" * 32)
+                denied(result, key)
+                self.assertTrue(self.search("灰鹭五八")["cards"])
+                if action == "expire":
+                    self.assertFalse(self.search()["cards"])
+                    self.fill_sources(4)
+                    self.assertEqual(self.observe(8, dict(PAGE, title="另一稿")), OK)
+                    self.now += 1
+                    self.assertEqual(self.observe(9), OK)
+        self.assertFalse(self.search()["cards"])
+
     def test_repair_cannot_read_locked_sources_or_hide_an_incomplete_search(self):
         self.pair()
         self.grant(BETA, "d" * 32)
@@ -775,10 +972,46 @@ svc.handle('admin:local', dict(op='forget', confirmed=True, host='alpha.test'))
         self.assertNotIn("incompleteHistory", self.search(period="today"))
         beta = self.browser.send("search", query="记忆", view=FULL, restrictTo=BETA, period="week")
         self.assertNotIn("incompleteHistory", beta["result"])
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=True), OK)
         self.assertEqual(self.browser.send("forget", view=FULL, all=True), OK)
         self.restart()
+        self.assertTrue(self.browser.send("status")["paused"])
+        self.assertEqual(self.observe(), DENIED)
         self.assertNotIn("incompleteHistory", self.search())
         self.assertNotIn("pausedHosts", self.search())
+
+    def test_clearing_monday_does_not_erase_last_weeks_unknown_pause_history(self):
+        monday = NOW - DAY - DAY // 2
+        self.now = monday - 7 * DAY
+        self.pair()
+        # Wednesday and Monday overflow. Tuesday's 64 gaps remain exact.
+        for at in [NOW - 6 * DAY, NOW - DAY, *(NOW + i * 2000 for i in range(64))]:
+            self.now = at
+            self.assertEqual(self.browser.send("pause", view=FULL, paused=True), OK)
+            self.now += 1000
+            self.assertEqual(self.browser.send("pause", view=FULL, paused=False), OK)
+        self.assertTrue(self.search(period="week")["incompleteHistory"])
+        self.assertEqual(self.browser.send("forget", view=FULL, start=monday, end=monday + DAY), OK)
+        self.restart()
+        week = self.search(period="week")
+        self.assertTrue(week.get("incompleteHistory"))
+        self.assertNotIn("pausedHosts", week)
+        self.assertFalse(week["uncovered"])
+        today = self.search(period="today")
+        self.assertNotIn("incompleteHistory", today)
+        self.assertEqual(today["pausedHosts"], [ALPHA])
+        grant = self.svc.state["grants"][ALPHA]
+        self.assertEqual(grant["unknownBefore"], monday)
+        self.assertEqual(len(grant["pauses"]), 64)
+        self.assertFalse(self.browser.send("status")["paused"])
+
+        self.now = monday + 30 * DAY - 1
+        self.assertTrue(self.search()["incompleteHistory"])
+        self.now += 1
+        self.assertNotIn("incompleteHistory", self.search())
+        self.restart()
+        self.assertNotIn("unknownBefore", self.svc.state["grants"][ALPHA])
+        self.assertEqual(self.search()["pausedHosts"], [ALPHA])
 
     def test_clear_during_pause_splits_history_without_resuming_collection(self):
         self.now -= 12 * DAY

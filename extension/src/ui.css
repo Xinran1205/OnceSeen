@@ -15,7 +15,8 @@
 
 * { box-sizing: border-box; }
 body, h1, h2, h3, p, blockquote { margin: 0; }
-body { min-width: 290px; }
+/* Chrome extension pages give the body a smaller default than the root. */
+body { min-width: 290px; font: inherit; }
 h1, h2, h3, strong { color: var(--ink); }
 h1 { font-size: clamp(28px, 3.2vw, 38px); line-height: 1.4; letter-spacing: -.04em; }
 h2 { font-size: 18px; line-height: 1.5; }
@@ -169,6 +170,11 @@ header { background: #fff; border-bottom: 1px solid var(--line); }
   padding: 12px 14px; border-radius: 10px; margin-bottom: 14px;
 }
 .message svg { margin-top: 3px; }
+.message > div { min-width: 0; }
+.landing-detail { margin-top: 4px; font-size: 13px; }
+.landing-detail summary { cursor: pointer; overflow-wrap: anywhere; }
+.landing-detail[open] summary { margin-bottom: 6px; }
+.landing-detail p { white-space: pre-wrap; }
 .recovery { align-items: center; flex-wrap: wrap; }
 .recovery p { flex: 1 1 180px; }
 .recovery svg { margin: 0; }
@@ -183,6 +189,16 @@ header { background: #fff; border-bottom: 1px solid var(--line); }
 .summary span { font-variant-numeric: tabular-nums; }
 .summary button { font-size: 13px; margin-left: auto; }
 .result-hint { margin-bottom: 16px; }
+.pagination {
+  position: sticky; top: 0; z-index: 1;
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  margin-bottom: 7px; padding: 7px 0; background: var(--paper);
+}
+.pagination .fine { font-weight: 600; }
+.pagination button { min-height: 34px; }
+.pagination button:last-child { background: var(--green); color: white; }
+.pagination button:last-child:not(:disabled):hover { background: #064e40; color: white; }
+.pagination ~ .evidence :is(button, blockquote, .history-panel) { scroll-margin-top: 54px; }
 .evidence { margin-bottom: 14px; padding-block: 21px 15px; }
 .meta { font-size: 13px; color: var(--muted); flex-wrap: wrap; row-gap: 4px; }
 .source, .card-bottom .fine { display: flex; align-items: center; gap: 6px; }
@@ -206,12 +222,38 @@ header { background: #fff; border-bottom: 1px solid var(--line); }
 .comparing button > bdi { font-size: 14px; color: var(--text); font-weight: 400; white-space: pre-wrap; }
 .evidence h3 { margin: 12px 0; font-size: 21px; letter-spacing: -.02em; }
 blockquote { padding-left: 14px; border-left: 3px solid #8fc6b6; white-space: pre-wrap; }
-.card-bottom { margin-top: 15px; }
+.card-bottom { margin-top: 15px; justify-content: start; flex-wrap: wrap; gap: 6px; }
+.card-bottom .link { margin-left: auto; }
+.card-bottom .plain { min-height: 32px; padding: 5px 8px; gap: 5px; font-size: 13px; }
+.card-bottom .plain:first-child { margin-left: -8px; }
+.card-bottom .plain[aria-expanded="true"] { background: var(--wash); color: var(--green); }
+.card-bottom .plain svg { width: 15px; height: 15px; }
+.card-bottom .plain svg:last-child { width: 13px; }
+.card-bottom .plain[aria-expanded="true"] svg:last-child { transform: rotate(180deg); }
 .card-bottom .fine { flex-wrap: wrap; }
 .card-bottom .fine svg { width: 15px; }
 .match, .conflict { margin-left: 7px; padding: 1px 7px; font-size: 12px; border-radius: 5px; }
 .match { color: var(--green); background: var(--wash); }
 .conflict { color: #87440f; background: #fff1d8; }
+
+/* Keep quotations as stored, with paragraph numbers outside the source text. */
+.passages { display: grid; gap: 8px; }
+.passage { padding: 5px 12px; border-left: 3px solid var(--line); }
+.passage.hit { background: #eef8f3; border-color: var(--green); color: var(--ink); }
+.hit .fine { color: var(--green); font-weight: 600; }
+.passage blockquote { border: 0; padding: 0; }
+.passage .fine, .history-pair .fine { display: block; font-size: 12px; margin-bottom: 3px; }
+.omission { padding: 5px 15px; }
+.passage bdi, .history-pair bdi { white-space: pre-wrap; }
+.history-panel { margin: 10px 0 4px; padding-top: 14px; border-top: 1px solid var(--line); }
+.history-pair { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 12px; font-size: 14px; }
+.history-pair > div { flex: 1 1 215px; min-width: 0; padding: 13px; border-radius: 10px; background: #eef8f3; }
+.history-pair > div:last-child { background: #f8f4ec; }
+.history-pair strong, .history-pair time { display: block; font-size: 13px; }
+.history-pair strong { color: var(--green); }
+.history-pair > div:last-child strong { color: #87440f; }
+.history-pair time { font-variant-numeric: tabular-nums; color: var(--muted); margin-bottom: 5px; }
+.history-pair p { margin-top: 10px; }
 
 /* Record controls */
 .settings { padding: 40px 0; }
@@ -308,6 +350,10 @@ dialog p { margin: 10px 0 24px; }
 .popup .evidence h3 { font-size: 16px; margin: 8px 0; }
 .popup .card-bottom { margin-top: 9px; }
 .popup .card-bottom button { font-size: 13px; }
+.popup .card-bottom .plain { padding-inline: 5px; gap: 3px; }
+.popup .card-bottom .plain:first-child { margin-left: -5px; }
+.popup .card-bottom .plain svg:last-child { display: none; }
+.popup .pagination button { font-size: 13px; padding-inline: 10px; }
 .popup .results > :last-child { margin-bottom: 0; }
 
 /* Pairing opens the action page in a tab, so a native prompt may take focus. */

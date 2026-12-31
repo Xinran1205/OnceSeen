@@ -1,22 +1,29 @@
-import {sites, type Capture, type Command, type State} from './client'
+import {findExcerpt, sites, type Capture, type Command, type State} from './client'
 import {id, Native, origin, Refused} from './native'
 
 type View = {
   port:chrome.runtime.Port; key:string; popup:boolean; tab?:number; state:State; bound:boolean
-  outside?:boolean; expires?:number; timer?:ReturnType<typeof setTimeout>
+  outside?:boolean; expires?:number; timer?:ReturnType<typeof setTimeout>; turn:number
 }
-type Pending = {key:string; url:string; host:string; tab:number; stamp:number; doc?:string}
+type Destination = {
+  view:string; host:string; expires:number; target:NonNullable<State['landingTarget']>
+}
+type Pending = Destination & {key:string; url:string; tab:number; stamp:number; doc?:string; muted?:boolean}
 const article = /^https:\/\/(alpha\.test|beta\.test)\/articles\/[0-9]{1,16}$/
 const siteOf = (url?:string) => /^https:\/\/(alpha\.test|beta\.test)\//.exec(url || '')?.[1]
 const views = new Set<View>()
 const launched = new Map<number,number>()
 const tracked = new Map<number,string>()
+// A verification tab can outlive its ticket, even after a wipe. Until its
+// first document arrives it must never fall back to ordinary collection.
+const verificationTabs = new Map<number,string>()
 const visits = new Map<number,State['visit']>()
 const capture = new Map<string,{epoch:string; state:Capture}>()
 const removing = new Set<string>()
 let pending: Pending | undefined
-let landing: {host:string; value: State['landing']} | undefined
-let status: Pick<State,'paused'|'sites'> = {paused:false,sites:[]}
+let landing: Destination & {value:State['landing']} | undefined
+let landingTimer:ReturnType<typeof setTimeout> | undefined
+let status: Pick<State,'paused'|'sites'|'asOf'> = {paused:false,sites:[]}
 let revision = -1
 let stamp = 0
 let locked = true
@@ -32,6 +39,7 @@ function discardResult(v:View) {
 function invalidate(notify = true) {
   stamp++
   pending = undefined
+  clearTimeout(landingTimer)
   landing = undefined
   visits.clear()
   for (const [tab, documentId] of tracked) {
@@ -39,9 +47,10 @@ function invalidate(notify = true) {
   }
   tracked.clear()
   for (const v of views) {
+    v.state.expired = !!(v.state.result || v.state.expired || v.state.reading)
     discardResult(v)
     v.state.landing = undefined
-    v.state.expired = false
+    v.state.landingTarget = undefined
     v.state.repair = false
     v.state.notice = undefined
     v.state.error = undefined
@@ -128,6 +137,12 @@ function post(v:View, update:Partial<State> = {}) {
   if (!views.has(v)) return
   const current = v.state.current
   const valid = link.port && link.paired && v.bound && !locked
+  const answer = update.result ?? v.state.result
+  const last = valid && landing && landing.expires > performance.now() &&
+    link.grants[landing.host] && (!v.popup || landing.host === current)
+    && (!answer?.restrictTo || landing.host === answer.restrictTo)
+    && (answer?.period !== 'week' && answer?.period !== 'today' ||
+        (landing.target.at >= answer.start! && landing.target.at < answer.end!)) ? landing : undefined
   v.state = {...v.state,...update, connected:!!link.port, paired:!!valid,
     paused:valid && status.paused || false,
     sites:valid ? status.sites.filter(s => !v.popup || s.host === current)
@@ -135,7 +150,8 @@ function post(v:View, update:Partial<State> = {}) {
         : s.enabled ? {...s,capture:readiness(s.host)} : s) : [],
     visit:valid && v.tab && current && link.grants[current]
       ? v.outside ? 'outside' : visits.get(v.tab) : undefined,
-    landing:valid && (!v.popup || landing?.host === current) ? landing?.value : undefined,
+    landing:last?.value, landingTarget:last?.view === v.key ? last.target : undefined,
+    asOf:valid ? status.asOf : undefined,
   }
   if (!valid) discardResult(v)
   if (v.state.result && (v.expires ?? 0) <= performance.now()) {
@@ -145,10 +161,19 @@ function post(v:View, update:Partial<State> = {}) {
   try { v.port.postMessage(v.state) } catch { retire(v) }
 }
 
+function clearLanding() {
+  clearTimeout(landingTimer)
+  if (!landing) return
+  landing = undefined
+  for (const v of views) post(v)
+}
+
 function notifyLanding(item:Pending, value: State['landing']) {
   if (pending !== item || stamp !== item.stamp) return
   pending = undefined
-  landing = {host:item.host,value}
+  if (item.muted || item.expires <= performance.now()) return
+  landing = {host:item.host,value,expires:item.expires,target:item.target,view:item.view}
+  landingTimer = setTimeout(clearLanding, Math.ceil(item.expires - performance.now()))
   for (const v of views) post(v)
 }
 
@@ -163,7 +188,7 @@ async function sync() {
       (old.enabled !== site.enabled || (old.count ?? 0) > (site.count ?? 0))))
   // A status response already in flight cannot reopen a revoked source.
   status = {sites:reply.sites.map(s => s.enabled && !link.grants[s.host]
-    ? {host:s.host,enabled:false} : {...s,held:!!link.held[s.host]}), paused:!!reply.paused}
+        ? {host:s.host,enabled:false} : {...s,held:!!link.held[s.host]}), paused:!!reply.paused, asOf:reply.asOf}
   revision = reply.revision
   if (changed) invalidate()
   for (const v of views) post(v)
@@ -273,33 +298,120 @@ async function blankTab() {
   throw new Refused()
 }
 
+function selection(v:View,key:string) {
+  const {source,selected} = findExcerpt(v.state.result,key)
+  if (!source || !selected || !v.expires || v.expires <= performance.now()) throw new Refused()
+  return {source,selected,expires:v.expires}
+}
+
 async function open(v:View,key:string) {
-  const selected = v.state.result?.cards.find(c => c.key === key || c.alternates?.some(a => a.key === key))
-  if (!selected || (v.expires ?? 0) <= performance.now()) throw new Refused()
+  const {source,selected,expires} = selection(v,key)
+  if (selected.used) throw new Refused()
   const before = stamp
   const session = link.session
-  const reply = await link.call('open',{key,view:v.key},() => before === stamp)
+  const reply = await link.call('open',{key,view:v.key},() =>
+    before === stamp && views.has(v) && expires > performance.now())
   const target = reply.url
   const host = siteOf(target)
-  if (!target || !host || selected.url !== target || !article.test(target)) throw new Refused()
+  if (!target || !host || source.url !== target || !article.test(target)) throw new Refused()
+  selected.used = true
   await checkScreen(session)
+  if (before !== stamp || !views.has(v) || expires <= performance.now()) throw new Refused()
   const tab = await blankTab()
+  // Chrome closes the popup when it creates this tab. The bridge and the
+  // original permission revision still have to survive the handoff.
+  await sync()
   const allowed = await link.permitted(host)
   await checkScreen(session)
-  if (!allowed || before !== stamp || !link.paired) throw new Refused()
-  landing = undefined
-  const item = pending = {key,url:target,host,tab,stamp}
-  setTimeout(() => notifyLanding(item,'unknown'), 14000)
+  if (!allowed || before !== stamp || !link.paired || expires <= performance.now()) throw new Refused()
+  clearLanding()
+  const {at,title,quote} = selected
+  const version = source.alternates && [source,...source.alternates].indexOf(selected) + 1
+  pending = {key,url:target,host,tab,stamp,view:v.key,expires,target:{url:target,at,title,quote,version}}
+  setTimeout(() => {
+    if (pending?.key === key) notifyLanding(pending,'unknown')
+  }, 14000)
+  verificationTabs.set(tab,'')
   await chrome.tabs.update(tab,{url:target})
 }
 
-async function act(v:View, cmd:Command) {
-  if (v.state.busy || locked) return
-  if (cmd.type === 'search' || cmd.type === 'forget' || cmd.type === 'revoke') {
-    discardResult(v)
-    landing = undefined
+type Read = Extract<Command,{type:'search'|'page'|'context'|'history'}>
+
+async function read(v:View, cmd:Read, turn:number, before:number, session:number) {
+  const view = v.key
+  const started = performance.now()
+  const result = v.state.result
+  const current = () => before === stamp && v.turn === turn && views.has(v) && link.paired
+  const first = cmd.type === 'search'
+  if (first) {
+    if (v.popup && cmd.restrictTo !== undefined) throw new Refused()
+  } else {
+    if (!result?.cursor || (v.expires ?? 0) <= started) throw new Refused()
+    if (cmd.type === 'page') {
+      if (cmd.cursor !== result.cursor) throw new Refused()
+    } else selection(v,cmd.key)
   }
-  post(v,{busy:true,notice:undefined,error:undefined,expired:false,repair:false})
+  const args = first ? {view,query:cmd.query,period:cmd.period,restrictTo:cmd.restrictTo}
+    : cmd.type === 'page' ? {view,cursor:cmd.cursor,direction:cmd.direction} : {view,key:cmd.key}
+  const reply = await link.call(cmd.type,args,() => current() && (first || v.state.result === result))
+  if (!current()) return
+  // A maintenance deletion or a missing Chrome grant may predate its
+  // notification. Recheck both after the evidence has crossed the bridge.
+  await sync()
+  if (!current()) return
+  if (reply.revision !== undefined && reply.revision !== revision) throw new Refused()
+  if (v.popup) {
+    const [now] = await chrome.tabs.query({active:true,lastFocusedWindow:true})
+    if (!now || now.id !== v.tab || siteOf(now.url) !== v.state.current) return retire(v)
+  }
+  await checkScreen(session)
+  if (!current()) return
+  if (first) {
+    if (!reply.result || reply.result.restrictTo !== cmd.restrictTo || !reply.ttlMs) throw new Refused()
+    const deadline = v.expires = started + reply.ttlMs
+    v.timer = setTimeout(() => {
+      if (v.expires === deadline && v.state.result) post(v)
+    }, Math.max(0, Math.ceil(deadline - performance.now())))
+    post(v,{result:reply.result})
+  } else if (result && v.state.result === result && (v.expires ?? 0) > performance.now()) {
+    if (cmd.type === 'page') {
+      const page = reply.result
+      if (!page?.cursor || page.cursor === result.cursor || page.query !== result.query ||
+          page.restrictTo !== result.restrictTo || page.period !== result.period ||
+          page.start !== result.start || page.end !== result.end ||
+          page.page !== (result.page ?? 1) + (cmd.direction === 'next' ? 1 : -1)) throw new Refused()
+      post(v,{result:page})
+    } else {
+      const {selected} = selection(v,cmd.key)
+      if (!Array.isArray(reply[cmd.type])) throw new Refused()
+      if (cmd.type === 'context') selected.context = reply.context
+      else selected.history = reply.history
+      post(v)
+    }
+  }
+}
+
+async function act(v:View, cmd:Command) {
+  const replacing = cmd.type === 'search' || cmd.type === 'dismiss' || cmd.type === 'forget' || cmd.type === 'revoke'
+  if (locked || v.state.busy && !(replacing && v.state.reading)) return
+  const turn = ++v.turn
+  const before = stamp
+  if (replacing) {
+    discardResult(v)
+    if (pending) pending.muted = true
+    clearLanding()
+  }
+  const reading = cmd.type === 'page' || cmd.type === 'context' || cmd.type === 'history'
+  if (cmd.type === 'context' || cmd.type === 'history') {
+    const {selected} = findExcerpt(v.state.result,cmd.key)
+    if (selected) delete selected[cmd.type]
+  }
+  if (cmd.type === 'dismiss') {
+    post(v,{busy:false,reading:false,error:undefined,expired:false})
+    if (v.bound && link.paired) void link.call('dismiss',{view:v.key}).catch(() => {})
+    return
+  }
+  post(v,{busy:true,reading:reading || cmd.type === 'search',notice:undefined,error:undefined,expired:false,repair:false})
   const view = v.key
   const session = link.session
   try {
@@ -335,26 +447,8 @@ async function act(v:View, cmd:Command) {
       if (!views.has(v) || !current || current.id !== v.tab || !v.state.current ||
           siteOf(current.url) !== v.state.current) throw new Refused()
     }
-    if (cmd.type === 'search') {
-      const before = stamp
-      const started = performance.now()
-      if (v.popup && cmd.restrictTo !== undefined) throw new Refused()
-      const reply = await link.call('search',{view,query:cmd.query,period:cmd.period,restrictTo:cmd.restrictTo},
-        () => before === stamp && views.has(v))
-      if (reply.result?.restrictTo !== cmd.restrictTo) throw new Refused()
-      if (before === stamp && link.paired && views.has(v) && reply.ttlMs) {
-        const deadline = v.expires = started + reply.ttlMs
-        if (v.popup) {
-          const [now] = await chrome.tabs.query({active:true,lastFocusedWindow:true})
-          if (!now || now.id !== v.tab || siteOf(now.url) !== v.state.current) return retire(v)
-        }
-        await checkScreen(session)
-        if (before !== stamp || !views.has(v)) return
-        v.timer = setTimeout(() => {
-          if (v.expires === deadline && v.state.result) post(v)
-        }, Math.max(0, Math.ceil(deadline - performance.now())))
-        post(v,{result:reply.result})
-      }
+    if (cmd.type === 'search' || reading) {
+      await read(v,cmd,turn,before,session)
     } else if (cmd.type === 'open') {
       await open(v,cmd.key)
     } else {
@@ -420,6 +514,7 @@ async function act(v:View, cmd:Command) {
     const source = error instanceof Refused && error.message === 'source'
     // The service discards all outstanding keys on a storage failure.
     if (storage || source) invalidate()
+    if (turn !== v.turn) return
     const repair = storage && (cmd.type === 'search' || cmd.type === 'rebuild')
     const clearing = cmd.type === 'forget' || cmd.type === 'revoke'
     post(v,{result:undefined,repair,error:clearing ?
@@ -430,9 +525,9 @@ async function act(v:View, cmd:Command) {
       cmd.type === 'pair' ? v.state.pairCode
         ? '未确认配对。若刚才已取消或配对码已过期，可重新发起并核对新码。'
         : '无法开始配对。请先结束其他配对操作。若曾配对，请回到原来的 Chrome 配置。只有确定放弃全部旧记录时，才从开始菜单的「曾见 · 合成试验维护」选择「解除配对并清空全部记录」，再重新配对。卸载程序会保留配对。' :
-      '操作未完成，请检查配对、站点权限和当前结果，再重新尝试。'})
+      reading ? '原结果已失效，请重新查找。' : '操作未完成，请检查配对、站点权限和当前结果，再重新尝试。'})
   } finally {
-    post(v,{busy:false,pairCode:undefined})
+    if (turn === v.turn) post(v,{busy:false,reading:false,pairCode:undefined})
   }
 }
 
@@ -451,7 +546,7 @@ chrome.runtime.onConnect.addListener(port => {
     return
   }
   if (tab) launched.delete(tab)
-  const v:View = {port,key:id(),popup,bound:false,state:{
+  const v:View = {port,key:id(),popup,bound:false,turn:0,state:{
     popup,connected:false,paired:false,paused:false,sites:[],
   }}
   views.add(v)
@@ -502,6 +597,11 @@ async function arrive(sender:chrome.runtime.MessageSender) {
       sender.documentLifecycle !== 'active' || locked) return
   if (!link.port || !link.paired) return
   const item = pending?.tab === tab ? pending : undefined
+  const verification = verificationTabs.get(tab)
+  if (verification === '' || verification === documentId) {
+    verificationTabs.set(tab,documentId)
+    if (!item) return
+  } else if (verification) verificationTabs.delete(tab)
   if (item && (item.url !== url || item.doc)) return notifyLanding(item,'unknown')
   if (item) item.doc = documentId
   const before = stamp
@@ -532,6 +632,7 @@ async function arrive(sender:chrome.runtime.MessageSender) {
     (item ? pending === item : !status.paused)
   if (item) {
     const answer = await link.call('verify',{...args,key:item.key},current)
+    await sync()
     if (!await valid()) return
     let value = answer.landing
     if (value === 'located') {
@@ -565,6 +666,7 @@ chrome.tabs.onUpdated.addListener((tab,change) => {
       change.url !== 'about:blank')) notifyLanding(pending,'unknown')
 })
 chrome.tabs.onRemoved.addListener(tab => {
+  verificationTabs.delete(tab)
   tracked.delete(tab)
   visits.delete(tab)
   launched.delete(tab)

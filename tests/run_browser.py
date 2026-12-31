@@ -22,7 +22,7 @@ from onceseen.install import temporary_registration
 
 SMOKE = ("Q00", "Q01", "Q02", "Q17", "Q17b")
 RECOVERY = ("W02", "Q12", "Q12b", "Q12c")
-CASES = (*SMOKE, "Q02b", "Q03", "Q04", "Q07", "Q09", "Q10", "Q11", "Q11b", "Q12", "Q12b", "Q12c",
+CASES = (*SMOKE, "Q18", "Q02b", "Q03", "Q04", "Q07", "Q09", "Q10", "Q11", "Q11b", "Q12", "Q12b", "Q12c",
          "Q13a", "Q13b", "Q13c", "Q14", "Q16", "W01a", "W01b", "W01c", "W01d", "W01e", "W01f", "W02", "W03")
 
 
@@ -107,7 +107,7 @@ def run_case(bundle, name, mode, evidence=None):
             # OS signal in the throwaway lab extension. Never change the packaged worker.
             extension = Path(done) / "extension"
             shutil.copytree(bundle / "extension", extension)
-            if mode in ("--demo", "--check-demo"):
+            if mode in ("--demo", "--check-demo", "--history", "--check-history"):
                 # The hands-off walkthrough has no ambient browser permissions outside
                 # this throwaway profile. Regression runs keep the original manifest.
                 path = extension / "manifest.json"
@@ -116,14 +116,14 @@ def run_case(bundle, name, mode, evidence=None):
                 path.write_text(json.dumps(manifest), encoding="utf-8")
             worker = extension / "background.js"
             shim = (ROOT / "tests" / "worker-probe.js").read_text(encoding="utf-8")
-            if name in ("Q10", "W03"):
+            if name in ("Q10", "Q18", "W03"):
                 shim = "globalThis.labLateSearch = true;\n" + shim
             worker.write_text(shim + worker.read_text(encoding="utf-8"), encoding="utf-8")
             args = ["node", "tests/browser.mjs", str(extension), str(home), name]
             args.extend([mode, str(Path(done) / "profile")])
             if evidence:
                 args.append(str(evidence))
-            interactive = mode in ("--demo", "--first")
+            interactive = mode in ("--demo", "--first", "--history")
             subprocess.run(args, cwd=ROOT, check=True, timeout=720 if interactive else 120)
             if name in RECOVERY or name in ("W01a", "W01b", "W01d"):
                 if name in RECOVERY:
@@ -147,6 +147,8 @@ def run_case(bundle, name, mode, evidence=None):
             markers.extend(["暂停窗红雀", "工作记忆的容量"])
         if name == "Q00" and mode != "--first":  # Interactive users can exit before clearing.
             markers.extend(["图二把长期记忆分为三类。", "给助手一段更长的过去"])
+        if name == "Q18" and mode != "--history":
+            markers.extend(["图二把长期记忆分为三类。", "短期缓存", "潮间带", "陶轮铭文"])
         if name in ("W01a", "W01b", "W01d"):
             markers.append("灰鹭五八")
         if name in ("Q10", "Q11", "Q16"):
@@ -174,6 +176,8 @@ def main():
         ("--check-demo", "Verify the comparison in headless Chrome"),
         ("--first", "Try first capture in an empty collection without pre-granted hosts"),
         ("--check-first", "Verify the first capture walkthrough in headless Chrome"),
+        ("--history", "Find the fourth source, inspect historical evidence and check the live page"),
+        ("--check-history", "Verify the historical evidence walkthrough in headless Chrome"),
     ):
         mode.add_argument(flag, action="store_const", dest="walkthrough", const=flag, help=help_text)
     args = p.parse_args()
@@ -183,7 +187,8 @@ def main():
         p.error("choose from " + ", ".join(CASES))
     cases = args.cases or (CASES if args.all else SMOKE)
     if args.walkthrough:
-        cases = ("Q00",) if args.walkthrough.endswith("-first") else ("Q01",)
+        cases = ("Q00" if args.walkthrough.endswith("-first") else
+                 "Q18" if args.walkthrough.endswith("-history") else "Q01",)
     bundle = ROOT / ".local" / "lab" / "OnceSeen"
     if not (bundle / "_internal" / "lab.flag").is_file():
         raise SystemExit("Run tools/build.ps1 -TestBuild first.")

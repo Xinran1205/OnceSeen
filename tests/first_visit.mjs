@@ -27,7 +27,8 @@ async function waitForRegistration(worker) {
   })
 }
 
-export async function checkFirstVisit({context,app,popup,source,site,plan,search,empty,ui,click,expectCount,grant,capture}) {
+export async function checkFirstVisit({context,app,popup,source,site,plan,search,empty,ui,click,expectCount,
+  grant,capture,clock,toolbar:openToolbar}) {
   const [worker] = context.serviceWorkers()
   const row = ui('site-' + host)
   const registered = () => worker.evaluate(async () => (await chrome.scripting.getRegisteredContentScripts())
@@ -91,6 +92,7 @@ export async function checkFirstVisit({context,app,popup,source,site,plan,search
   await toolbar(undefined,/未确认本页已记录/)
   assert.equal(await empty('漏采朱鹮','all'),'no-match')
   assert.deepEqual(await counts(),{extracted:0,sent:0})
+  await clock(plan.previousWeek[0] + 60_000)
   await visit(A1)
   await expectCount(host,1)
   await toolbar('saved',/已记录，可在本站查找/)
@@ -132,10 +134,63 @@ export async function checkFirstVisit({context,app,popup,source,site,plan,search
   await expectCount(host,1)
   assert.deepEqual(site.opened.splice(0),[A1.url])
   await app.bringToFront()
+  await checkNewVisit({app,popup,worker,plan,empty,click,ui,clock,visit,expectCount,source,openToolbar})
   await click('revoke-' + host)
   await click('confirm')
   await ui('grant-' + host).waitFor()
   assert.equal(await ui('card').count(),0)
   assert.equal(await empty('长期记忆','all'),'no-match')
   assert.deepEqual((await search('正常银杏')).map(c => c.url),[plan.pages.B1.url])
+}
+
+async function checkNewVisit({app,popup,worker,plan,empty,click,ui,clock,visit,expectCount,source,openToolbar}) {
+  for (const [minutes,paused] of [[2,true],[3,false]]) {
+    await clock(plan.previousWeek[0] + minutes * 60_000)
+    await click('pause')
+    await app.locator(`[data-testid="pause"][data-paused="${paused}"]`).waitFor()
+  }
+  await clock(plan.queryAt)
+  const clue = '只查上周的羽叶红枫'
+  const searches = () => worker.evaluate(() => globalThis.labSession.searches)
+  const paragraph = '羽叶红枫今日入库。'
+  const before = await searches()
+  assert.equal(await empty(clue,'auto'),'no-match')
+  // Hold a real in-flight observation until both UIs have searched the previous week.
+  await worker.evaluate(() => {
+    const original = chrome.tabs.sendMessage
+    chrome.tabs.sendMessage = async (...args) => {
+      const reply = await original(...args)
+      if (args[1].type === 'observe' && reply?.paragraphs) {
+        chrome.tabs.sendMessage = original
+        await new Promise(resolve => { globalThis.resumeVisit = resolve })
+      }
+      return reply
+    }
+  })
+  await visit({...plan.pages.A1,p2:paragraph})
+  const {opened:view,find} = await openToolbar(worker,source)
+  assert.deepEqual(await find(clue),[])
+  const details = () => app.evaluate(() => {
+    const read = doc => doc.querySelector('[data-testid="results"]').innerText
+    return [read(document),read(chrome.extension.getViews({type:'popup'})[0].document)]
+  })
+  const original = await details()
+  for (const result of original) {
+    assert.match(result,/2026\/12\/21.*2026\/12\/27/)
+    assert.match(result,/上周曾暂停/)
+    assert.match(result,/去掉时间/)
+  }
+  await worker.evaluate(() => globalThis.resumeVisit())
+  await expectCount(host,2)
+  await popup.waitForFunction(w => w.document.querySelector('[data-visit="saved"]'),view)
+  assert.equal(await searches(),before + 2)
+  assert.deepEqual(await details(),original)
+  await view.evaluate(w => w.document.querySelector('[data-testid="remove-period"]').click())
+  const quote = await popup.waitForFunction(w => w.document.querySelector('[data-testid="quote"]'),view)
+  assert.equal(await quote.evaluate(p => p.innerText),paragraph)
+  await view.evaluate(w => w.close())
+  await app.bringToFront()
+  await click('remove-period')
+  assert.equal(await ui('quote').innerText(),paragraph)
+  assert.equal(await searches(),before + 4)
 }

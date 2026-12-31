@@ -8,11 +8,11 @@ import unicodedata
 from bisect import insort
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, tzinfo
-from heapq import nlargest
 from pathlib import Path
 
 
 _RETENTION_MS = 30 * 86_400_000
+PAGE_SIZE = 3
 ARTICLE = re.compile(r"https://(alpha\.test|beta\.test)/articles/[0-9]{1,16}")
 _HAN = r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]"
 _WORDS = re.compile(f"({_HAN}+)|[a-z0-9]+(?:\\+\\+|#)?")
@@ -168,11 +168,42 @@ def _match(words, phrases, scoring, title, paragraphs):
         # A hint in the title should not hide an equally literal body quote.
         exact = [sum(p in part for p in phrases) for part in normalized]
         best = max(body, key=lambda i: (exact[i], len(hits[i])))
-        title_only = exact[0] > exact[best]
+        title_only = exact[best] == 0
     else:
         best = max(body, key=lambda i: len(hits[i]))
         title_only = matched == hits[0] and hits[best] != matched
     return len(matched), best - 1, title_only
+
+
+def context(card, query):
+    """Keep one witness per literal quote, merging overlapping windows."""
+    if card.get("titleOnly"):
+        return []
+    parts = card["paragraphs"]
+    hits = {card["index"]}
+    phrases = [a or b for a, b in _QUOTES.findall(_normal(query))]
+    if len(phrases) > 1:
+        normalized = [_normal(p) for p in parts]
+        for phrase in phrases:
+            if not any(phrase in normalized[i] for i in hits):
+                witness = next((i for i, p in enumerate(normalized) if phrase in p), None)
+                if witness is not None:
+                    hits.add(witness)
+    return [dict(index=i, text=p, hit=i in hits) for i, p in enumerate(parts)
+            if i in hits or i - 1 in hits or i + 1 in hits]
+
+
+def _contrast(card, other):
+    # An insertion, move or repetition need not imply a replacement. Show
+    # independently numbered samples. Prefer differences near the actual hit.
+    selected = card["paragraphs"]
+    changed = [i for i in range(max(len(selected), len(other)))
+               if i >= min(len(selected), len(other)) or selected[i] != other[i]]
+    if not changed:
+        return {}
+    index = min(changed, key=lambda i: abs(i - card["index"]))
+    return {name: dict(index=index, text=parts[index])
+            for name, parts in (("selected", selected), ("other", other)) if index < len(parts)}
 
 
 class Memory:
@@ -348,7 +379,7 @@ class Memory:
             return True
         return False
 
-    def search(self, *, hosts: list[str], query: str, now: int, period: str) -> dict:
+    def search(self, *, hosts: list[str], query: str, now: int, period: str, snapshot=None) -> dict:
         self.expire(now)
         text = _normal(query)
         outside = _QUOTES.sub("…", text)
@@ -399,21 +430,23 @@ class Memory:
                 if self._checked.get(host) != data_version:
                     _check_index(db, host, table)
             groups = self._candidates(partitions, params, words, phrases, scoring)
-            winners = nlargest(3, groups.values(), key=lambda group: group.rank)
-            result["cards"] = [self._card(group) for group in winners]
+            winners = sorted(groups.values(), key=lambda group: group.rank, reverse=True)
+            if snapshot is not None:
+                snapshot.extend(winners)
+            result["cards"] = self.page(winners, 0)
             result["ambiguous"] = len(winners) >= 2 and winners[0].rank[:2] == winners[1].rank[:2]
         self._checked.update(dict.fromkeys(partitions, data_version))
         return result
 
+    def page(self, snapshot, offset):
+        return [self._card(group) for group in snapshot[offset:offset + PAGE_SIZE]]
+
     def _card(self, group):
-        # Still in the search snapshot. Materialize only the leading versions
-        # of the three winning sources.
         versions = []
         for rank, version, index, title_only in reversed(group.matches):
             _, within, at, url, event = rank
-            row = self._db.execute("SELECT title,body FROM versions WHERE id=?", (version,)).fetchone()
-            card = dict(event=event, url=url, at=at, within=within,
-                        title=row["title"], paragraphs=json.loads(row["body"]), index=index)
+            card = dict(event=event, url=url, at=at, within=within, index=index)
+            self.read(card, version)
             if title_only:
                 card.update(titleOnly=True, index=0)
             versions.append(card)
@@ -421,6 +454,46 @@ class Memory:
         if others:
             main.update(alternates=others, matchCount=group.count)
         return main
+
+    def read(self, card, version=None):
+        row = self._db.execute("""
+            SELECT v.* FROM events e JOIN versions v ON e.version=v.id
+            WHERE e.event=? AND e.at=? AND v.url=?
+        """, (card["event"], card["at"], card["url"])).fetchone()
+        if not row or version is not None and version != row["id"]:
+            raise InvalidSource("missing observation")
+        parts = _paragraphs(row["host"], row)
+        if card["index"] >= len(parts):
+            raise InvalidSource("missing passage")
+        card.update(title=row["title"], paragraphs=parts)
+        return row["id"]
+
+    def boundary(self):
+        # The service is the sole writer. Inserts append during a live query.
+        # Wipes invalidate it; any other connection's write must do so too.
+        return (self._db.execute("PRAGMA data_version").fetchone()[0],
+                self._db.execute("SELECT coalesce(max(rowid),0) FROM events").fetchone()[0])
+
+    def history(self, card, version, criteria, now, last_row):
+        hard = criteria["period"] in ("week", "today")
+        params = dict(url=card["url"], host=ARTICLE.fullmatch(card["url"])[1],
+                      version=version, at=card["at"], now=now, last=last_row,
+                      hard=hard, start=criteria["start"], end=criteria["end"])
+        records = []
+        # Never infer an order between visits with the same timestamp.
+        for relation, comparison, order in (("earlier", "<", "DESC"), ("sameTime", "=", "ASC"),
+                                            ("later", ">", "ASC")):
+            row = self._db.execute(f"""
+                SELECT v.*,e.at FROM versions v JOIN events e ON e.version=v.id
+                WHERE v.host=:host AND v.url=:url AND v.id!=:version AND e.rowid<=:last AND e.at<=:now
+                  AND (NOT :hard OR (e.at>=:start AND e.at<:end)) AND e.at {comparison} :at
+                ORDER BY e.at {order}, e.event LIMIT 1
+            """, params).fetchone()
+            if row:
+                parts = _paragraphs(row["host"], row)
+                records.append(dict(relation=relation, at=row["at"], title=row["title"],
+                                    **_contrast(card, parts)))
+        return records
 
     def _candidates(self, partitions, params, words, phrases, scoring):
         start, end = params["start"], params["end"]

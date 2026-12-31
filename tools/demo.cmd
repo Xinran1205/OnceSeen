@@ -8,6 +8,10 @@ if "%~1"=="--first" (
   ".venv\Scripts\python.exe" -B tests\run_browser.py --first
 ) else if "%~1"=="--check-first" (
   ".venv\Scripts\python.exe" -B tests\run_browser.py --check-first
+) else if "%~1"=="--evidence" (
+  ".venv\Scripts\python.exe" -B tests\run_browser.py --history
+) else if "%~1"=="--check-evidence" (
+  ".venv\Scripts\python.exe" -B tests\run_browser.py --check-history
 ) else if "%~1"=="--check" (
   ".venv\Scripts\python.exe" -B tests\run_browser.py --check-demo
 ) else (

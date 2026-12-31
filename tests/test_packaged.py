@@ -69,6 +69,7 @@ class Port:
         size, = struct.unpack("<I", self._read(4, deadline))
         if not 0 < size <= 512 * 1024:
             raise AssertionError("invalid response length")
+        self.reply_bytes = size
         return json.loads(self._read(size, deadline).decode("utf-8"))
 
 
@@ -147,6 +148,44 @@ if os.getenv("ONCESEEN_PACKED_TESTS") == "1":
             self.assertEqual(first.send("grant", view=FULL, host=HOST, epoch=EPOCH), OK)
             revision = first.send("status")["revision"]
             self.assertEqual(first.send("observe", event="d" * 32, revision=revision, **PAGE), OK)
+
+        def test_long_evidence_frames_over_the_actual_bridge(self):
+            with self.port() as port:
+                self.pair_and_observe(port)
+                revision = port.send("status")["revision"]
+                # Four distinct URLs, three full length versions each. The
+                # non-BMP tail checks UTF-8 framing beyond three-byte Han.
+                parts = ["瓷" * 2000] * 20
+                parts[1] = "陶轮铭文" + "𠀀" * 1996
+                for n in range(12):
+                    parts[2] = str(n % 3) + "釉" * 1999
+                    self.assertEqual(port.send("observe", revision=revision, event=f"{n:032x}",
+                                               url=f"https://alpha.test/articles/{n // 3}",
+                                               title="陶" * 200, paragraphs=parts), OK)
+                sizes = {}
+                result = port.send("search", view=FULL, query="陶轮铭文", period="all")["result"]
+                sizes["first"] = port.reply_bytes
+                self.assertTrue(result["hasMore"])
+                self.assertEqual(len(result["cards"]), 3)
+                for card in result["cards"]:
+                    self.assertEqual(len(card["alternates"]), 2)
+                    self.assertEqual([v["quote"] for v in [card, *card["alternates"]]], [parts[1]] * 3)
+                result = port.send("page", view=FULL, direction="next", cursor=result["cursor"])["result"]
+                sizes["second"] = port.reply_bytes
+                card, = result["cards"]
+                self.assertFalse(result["hasMore"])
+                self.assertEqual(card["url"], "https://alpha.test/articles/0")
+                context = port.send("context", view=FULL, key=card["key"])["context"]
+                sizes["context"] = port.reply_bytes
+                self.assertEqual([para["text"] for para in context], parts[:3])
+                ref, = port.send("history", view=FULL, key=card["key"])["history"]
+                sizes["history"] = port.reply_bytes
+                self.assertEqual((ref["relation"], ref["other"]["index"]), ("sameTime", 2))
+                self.assertEqual(ref["selected"]["text"], parts[2])
+                self.assertEqual(ref["other"]["text"], "0" + "釉" * 1999)
+                self.assertEqual(port.send("forget", view=FULL, all=True), OK)
+                self.assertEqual(port.send("context", view=FULL, key=card["key"]), DENIED)
+                print(json.dumps({"evidence_reply_bytes": sizes}), flush=True)
 
         def test_no_tcp_or_udp_endpoints_sampled_during_local_queries(self):
             """W03 snapshots can miss transient sockets and work delegated to other processes."""

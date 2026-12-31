@@ -11,7 +11,7 @@ import { assertFirstDay, assertHardWeek, assertRecall, routeArticles, scenario, 
 const { chromium } = createRequire(new URL('../extension/package.json', import.meta.url))('playwright')
 const [extension, data, name, mode, profile, evidence] = process.argv.slice(2)
 const resume = mode === '--resume'
-const demo = mode === '--demo' || mode === '--first'
+const demo = mode === '--demo' || mode === '--first' || mode === '--history'
 const firstWalkthrough = mode === '--first' || mode === '--check-first'
 const trial = {run:randomUUID(), name, fixture:2, queries:[], opens:[]}
 const retrieval = ['Q03','Q04','Q07','Q13a','Q13b','Q13c','Q14'].includes(name)
@@ -19,7 +19,7 @@ const lifecycle = ['Q10','Q11','Q11b','Q16'].includes(name)
 const recovery = ['Q12','Q12b','Q12c','W02'].includes(name)
 const permissions = ['W01a','W01b','W01c','W01d','W01e','W01f'].includes(name)
 assert.ok(extension && data && (retrieval || lifecycle || permissions || recovery ||
-  ['Q00','Q01','Q02','Q02b','Q09','Q17','Q17b','W03'].includes(name)),
+  ['Q00','Q01','Q02','Q02b','Q09','Q17','Q17b','Q18','W03'].includes(name)),
   'node tests/browser.mjs <extension dir> <test-data dir> <case>')
 const dist = resolve(extension)
 if (evidence) {
@@ -137,7 +137,7 @@ try {
       chrome.permissions.contains({origins:['https://' + host + '/*']}), host)
     const prior = await permission()
     if (prior) {
-      assert.ok(resume || mode === '--demo' || mode === '--check-demo', '新配置不能预授主机权限')
+      assert.ok(resume || ['--demo','--check-demo','--history','--check-history'].includes(mode), '新配置不能预授主机权限')
       return click('grant-' + host)
     }
     await click('grant-' + host)
@@ -279,7 +279,7 @@ try {
         today: await empty('量子传感器', 'today')
       })
       assert.match(await ui('no-match').innerText(),/已查找，没有匹配/)
-    } else {
+    } else if (name !== 'Q18') {  // Q18 measures the first lookup with a cold index validation cache.
       assert.equal(await empty('蓝杉九四七', 'all'), 'no-match', '排除页不能进入结果')
     }
   }
@@ -310,6 +310,10 @@ try {
   }
   if (mode === '--first') {
     await waitForExit()
+  } else if (name === 'Q18') {
+    const {checkHistory} = await import('./evidence.mjs')
+    await checkHistory({context,app,popup,source,site,plan,search,click,ui,expectCount,capture,toolbar,trial,demo})
+    if (demo) await waitForExit()
   } else if (mode === '--demo' || mode === '--check-demo') {
     const revised = '改稿将长期记忆分为四类。'
     const {url,p2} = plan.pages.B1
@@ -397,7 +401,7 @@ try {
     await checkLifecycle({name,context,app,popup,source,site,plan,search,empty,ui,click,expectCount,clock,grant,visit})
   } else if (name === 'W01e') {
     const {checkFirstVisit} = await import('./first_visit.mjs')
-    await checkFirstVisit({context,app,popup,source,site,plan,search,empty,ui,click,expectCount,grant,capture})
+    await checkFirstVisit({context,app,popup,source,site,plan,search,empty,ui,click,expectCount,grant,capture,clock,toolbar})
   } else if (name === 'W01f') {
     const {checkRevokedBody} = await import('./permission_lifecycle.mjs')
     await checkRevokedBody({context,app,popup,source,site,plan,search,empty,ui,click,expectCount,grant})
@@ -534,14 +538,7 @@ try {
     await expectCount('alpha.test',0)
   }
 
-  async function checkToolbar(worker, alphaTab) {
-    // Add a new beta-only phrase after scoring Q01, keeping its fixtures and oracle unchanged.
-    site.show({...plan.pages.B1, p3:'灰鹭五八'})
-    await source.bringToFront()
-    await source.goto(plan.pages.B1.url)
-    await expectCount('beta.test', 2)
-    assert.deepEqual((await search('灰鹭五八')).map(c => c.url), ['https://beta.test/articles/42'])
-    assert.deepEqual(site.opened.splice(0), ['https://beta.test/articles/42'])
+  async function toolbar(worker, alphaTab) {
     await alphaTab.bringToFront()
     await worker.evaluate(() => chrome.action.openPopup())
     // Playwright does not expose the toolbar as a Page. Drive the actual popup DOM from
@@ -561,6 +558,18 @@ try {
       await popup.waitForFunction(w => w.document.querySelector('[data-testid="results"][data-period]'),opened)
       return opened.evaluate(w => [...w.document.querySelectorAll('[data-testid="card"]')].map(c => c.dataset.url))
     }
+    return {opened,find}
+  }
+
+  async function checkToolbar(worker, alphaTab) {
+    // Add a new beta-only phrase after scoring Q01, keeping its fixtures and oracle unchanged.
+    site.show({...plan.pages.B1, p3:'灰鹭五八'})
+    await source.bringToFront()
+    await source.goto(plan.pages.B1.url)
+    await expectCount('beta.test', 2)
+    assert.deepEqual((await search('灰鹭五八')).map(c => c.url), ['https://beta.test/articles/42'])
+    assert.deepEqual(site.opened.splice(0), ['https://beta.test/articles/42'])
+    const {opened,find} = await toolbar(worker,alphaTab)
     assert.deepEqual(await find('灰鹭五八'), [])
     assert.deepEqual(await find('长期记忆'), ['https://alpha.test/articles/17'])
     assert.equal(await opened.evaluate(w => w.document.body.innerText.includes('beta.test')),false)

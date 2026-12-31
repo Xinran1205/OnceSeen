@@ -41,7 +41,9 @@
       const listeners = new WeakMap()
       port.onMessage.addListener = fn => {
         const deliver = reply => {
-          if (globalThis.labWaitForSearch && reply.result?.cards.length === 1) {
+          const hold = globalThis.labWaitForSearch
+          if ((hold === true && reply.result?.cards.length === 1) ||
+              (hold === 'page' && reply.result?.page) || (hold === 'history' && reply.history?.length)) {
             globalThis.labWaitForSearch = false
             globalThis.labDeliverSearch = () => {
               delete globalThis.labDeliverSearch
