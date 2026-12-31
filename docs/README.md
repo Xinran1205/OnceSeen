@@ -21,7 +21,7 @@
 
 ## 研究依据
 
-- [产品与竞品](research/product.md)对照同一条找回任务，含既有工具够用的反证。
+- [产品与竞品](research/product.md)含 [Chrome 历史、全文扩展和曾见的同题实测](research/product.md#三种工具同题实测)，分开看授权前损失和版本辨认。
 - [Windows 与采集](research/windows.md)从权限证据追到安装、本机页面、配对、升级与断桥清除。
 - [检索与记忆](research/retrieval.md)含双字查询探针、索引、模型与成本算例。
 - [Agent 运行与端云](research/runtime.md)比较单一规划循环的部署方式、状态恢复与推理预算。

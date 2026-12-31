@@ -25,6 +25,8 @@
 
 [扩展自带完整页和弹窗](research/windows.md#本机页面凭什么取得一次会话)共享已配对桥，服务不监听网页端口。权限取页面会话、当前站点许可和本次操作的交集。网页、配置文件或新标签不能仅凭扩展 ID、页面地址或旧消息取权。
 
+**断网时也要证明谁拒绝了请求。** 原先 `connect-src 'none'` 能挡住 `fetch`，合成图片请求却抵达了测试拦截器。[扩展清单](../extension/manifest.json)改用 [default-src](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy/default-src) 默认拒绝资源加载，只放行包内脚本与样式，另禁表单提交。[Chrome 扩展页策略](https://developer.chrome.com/docs/extensions/reference/manifest/content-security-policy)适用于扩展页面和后台 Worker。[W03 探针](../tests/session.mjs)要求浏览器产生可信的强制拦截事件，检查页面图片、页面与后台的连接请求均未抵达路由。探针使用固定合成地址，不含搜索内容。此检查不涵盖所有导航、内容脚本或系统通信。
+
 | 检查点 | 放行条件与失败判据 |
 | --- | --- |
 | 界面与内容脚本 | 扩展后台从实际发送者确定角色、文档和用途。仅明确启动的完整页允许跨站查询。弹窗限定已核实的当前精确主机，切站即失效。采集脚本不得调用搜索、管理或打开。禁止外部消息入口 |

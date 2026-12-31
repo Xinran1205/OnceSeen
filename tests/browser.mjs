@@ -262,15 +262,47 @@ try {
   }
 
   if (demo || mode === '--check-demo') {
-    site.show({...plan.pages.B1, p2:'改稿将长期记忆分为四类。'})
+    const revised = '改稿将长期记忆分为四类。'
+    const {url,p2} = plan.pages.B1
+    site.show({...plan.pages.B1, p2:revised})
     await source.bringToFront()
-    await source.goto(plan.pages.B1.url)
+    await source.goto(url)
     await expectCount('beta.test',2)
-    assert.deepEqual(site.opened.splice(0),[plan.pages.B1.url])
+    assert.deepEqual(site.opened.splice(0),[url])
+    await app.bringToFront()
+    await click('pause')
+    await app.locator('[data-testid="pause"][data-paused="true"]').waitFor()
     assert.equal((await search(plan.query))[0].url, 'https://alpha.test/articles/17')
     assert.equal(await ui('version').count(), 2)
-    console.log('已准备合成记录。点击打开原页，或清空后试搜“记忆”。关闭完整搜索页结束演示，最长 10 分钟。')
-    if (!demo) setTimeout(() => void app.close(), 300)
+    console.log('合成记录已暂停。可选 beta.test 切换两版，打开原页核对。关闭完整搜索页结束演示，最长 10 分钟。')
+    if (!demo) {
+      await ui('site-filter').selectOption('beta.test')
+      await app.locator('[data-testid="results"][data-period="prefer"]').waitFor()
+      assert.equal(await ui('card').count(),1)
+      for (const [hour,quote,status] of [[9,p2,'changed'],[12,revised,'located']]) {
+        await ui('version').filter({hasText:hour === 9 ? '09:00' : '12:00'}).click()
+        assert.equal(await ui('quote').innerText(),quote)
+        assert.deepEqual(site.opened,[])
+        const [target] = await Promise.all([context.waitForEvent('page'),click('open')])
+        await target.waitForURL(url)
+        await app.locator('[data-testid="landing"][data-status="' + status + '"]').waitFor()
+        assert.equal(await target.locator('article p').nth(1).innerText(),revised)
+        assert.deepEqual(await target.locator('[data-onceseen-hit]').allTextContents(),
+          status === 'located' ? [revised] : [])
+        assert.deepEqual(site.opened.splice(0),[url])
+        await target.close()
+        await app.bringToFront()
+      }
+      await expectCount('beta.test',2)
+      await ui('site-filter').selectOption('')
+      await app.locator('[data-testid="results"][data-period="prefer"]').waitFor()
+      await click('period-week')
+      await app.locator('[data-testid="results"][data-period="week"]').waitFor()
+      assert.equal(await ui('card').getAttribute('data-url'),plan.pages.A1.url)
+      assert.deepEqual(site.blocked,[])
+      assert.deepEqual(errors,[])
+      setTimeout(() => void app.close(), 300)
+    }
     await app.waitForEvent('close', {timeout:600_000}).catch(e => {
       if (e.name !== 'TimeoutError' && !app.isClosed()) throw e
     })

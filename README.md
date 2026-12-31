@@ -4,7 +4,7 @@
 
 今天看到的转载和上周那一页可能逐字相同。**OnceSeen 想帮你凭几个细节找回当时打开的文章，尽量回到记得的那一段。** 先看当时的站点、日期和原句。今天原页改了，就把旧记录和现在能核实的内容分开。
 
-**Windows 本机原型已能用两个合成站点演示。** [准备与复跑](docs/development.md)后双击 [tools/demo.cmd](tools/demo.cmd)，试着搜“记忆”，再切换到“只看上周”。演示自动准备一份临时浏览经历，关闭完整搜索页即结束。没有接入日常浏览历史、真实站点或模型。安装试验包尚未签名、未发布。
+**Windows 本机原型已能用两个合成站点演示。** [准备与复跑](docs/development.md)后双击 [tools/demo.cmd](tools/demo.cmd)，选择乙站 `beta.test`，切换同一网址下的两条时间，看原句怎样从“三类”变成“四类”。点开旧版，检查曾见会不会把今天的段落认成旧原文。关闭完整搜索页即结束。没有接入日常浏览历史、真实站点或模型。安装试验包尚未签名、未发布。
 
 ## 日常使用的目标
 
@@ -18,7 +18,7 @@
 
 ## 从哪里开始
 
-- **评估产品**　[谁值得装](docs/product.md) · [与现成工具比较](docs/research/product.md) · [怎样算找对](docs/evaluation.md)
+- **评估产品**　[谁值得装](docs/product.md) · [三种工具同题实测](docs/research/product.md#三种工具同题实测) · [怎样算找对](docs/evaluation.md)
 - **接手开发**　[当前停点](HANDOFF.md) · [协作约定](AGENTS.md) · [文档地图](docs/README.md)
 - **动手学习**　[一条错链如何查](learning/README.md) · [独立教材与离线网站](docs/README.md#学习入口)
 
