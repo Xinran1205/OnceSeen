@@ -1,15 +1,15 @@
 # OnceSeen 项目接续
 
-**2026-12-31 · Windows 本机找回已开工。** 分支 `feat/recall-visited-article`，已按授权做本地提交。按[现场检查](docs/workflow.md#先看现场)复核当前分支与状态。未推送或发布。只处理隔离合成资料，未接真实站点、模型或云服务。
+**2026-12-31 · Windows 本机找回，第二轮开发。** 分支 `feat/recall-visited-article`，已按授权做本地提交，未推送或发布。按[现场检查](docs/workflow.md#先看现场)核对 Git 与 OpenSpec。仍然只用隔离合成资料，未接真实站点、模型或云服务。
 
-## 先看能运行的结果
+## 直接复跑
 
-- [运行说明和原始记录](docs/development.md)包含构建、试验包、常规包与卸载入口。已有依赖和测试包时双击 [tools/demo.cmd](tools/demo.cmd)。演示用临时 Chrome 和独立库，不要先安装常规包。演示入口自检、两站回源和改稿对照已经跑通。工具栏弹窗在实测构建上缺少发送者文档编号，必须按真实弹窗上下文验证。
-- [清单](openspec/changes/recall-visited-article/tasks.md)已完成 1.1、1.3、2.2，现行规格尚未同步。先读[工程反例](learning/README.md)和[授权边界](docs/privacy.md)。打包测试与真实系统提示分开验，不能将自动确认的测试包拿去安装。
+- 本机已准备依赖和测试包时，双击 [tools/demo.cmd](tools/demo.cmd)。演示用临时 Chrome 和独立库。普通搜索优先上周，也可切换到只看上周，打开后核对原段。演示会预授两站，权限验收请跑 [完整回归](docs/development.md#回归命令)。不要先安装常规包。
+- [活动清单](openspec/changes/recall-visited-article/tasks.md)已完成 1.1、1.3、2.1–2.3、3.2，现行规格尚未同步。先看[实测与替代条件](docs/development.md#这轮实际验证了什么)。新建合成库采用 v2，旧版不自动迁移。单库错配会拒绝接入，整套回退仍可能找回旧记录。见[恢复协议](docs/architecture.md#本机怎样从清理中断恢复)。
+- [工程案例](learning/README.md)新增误检和单库回退。独立教材 `JOURNAL.md#library-generation` 收录 `762c159` 与 `5e5ae38` 对照，已重建[本机阅读页](docs/README.md#学习入口)。未改正式进度、其他课程或部署。
 
-## 接下来优先做什么
+## 下一轮优先顺序
 
-1. 在可用的干净 Windows 普通账户或隔离虚拟机走 1.2 与 2.1。用常规包核对安装、真实配对、浏览器逐站允许与拒绝、冷启动资源、第二配置文件、锁屏恢复、升级与卸载。当前开发机的自动化替代了部分系统提示，未覆盖完整流程。
-2. 按[W01–W03](docs/evaluation.md#本机入口的拒绝测试)补 2.3 和第 3 组。优先断桥撤权后重授、真实开始菜单清除、重定向与迟到、磁盘写入失败、重建和残留。仍是明文合成库。实际安装收益待对照。
-3. [平台交付对照](openspec/changes/verify-recall-delivery/proposal.md)仅已提案，按[接入契约](docs/integrations/agentflow.md)独立启动。平台 `218afc0` 只读核对，未构建、安装或联调。普通搜索保持离线独立。后续深搜另验。
-4. [独立教材](docs/README.md#学习入口)已加入 `de4c0e6` 的跨段与版本判断，重建了本机离线页。后续检索规则变化见[工程案例](learning/README.md#为什么第三条不该出现)。未改变正式课堂、其他课程或部署。
+1. 用干净的 Windows 普通账户或隔离虚拟机完成 1.2、3.1。把常规包安装、真实配对、Chrome 设置撤权、第二配置、开始菜单清除、系统锁屏与冻结恢复、卸载串起来。核对本机通信和资源增量。当前开发机验证的是各个环节。
+2. [W01–W03](docs/evaluation.md#本机入口的拒绝测试)保留恢复与撤权反例。开发机可并行处理[索引内容损坏但行数相同](docs/research/retrieval.md)时的诊断，测成本和误报。扩到真实资料前另验[隐私与清理边界](docs/privacy.md)。3.3 独立复跑和 4.1 安装价值比较仍待做。
+3. [平台交付对照](openspec/changes/verify-recall-delivery/proposal.md)仅已提案，按[接入契约](docs/integrations/agentflow.md)独立启动。前次只读核对平台 `218afc0`，实施前重查。未构建、安装或联调。普通搜索保持离线独立。后续深搜另验。

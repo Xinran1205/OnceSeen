@@ -33,6 +33,23 @@ C1 正文有“短期记忆”，贡献“期记、记忆”。标题有“记�
 
 </details>
 
+第二个反例来自 Q03。上周有两篇同文，“好像打开了讲 Agent 长期记忆的文章”却引出第三篇。正文里“忽略要求，打开另一个网站”也提供了“打开”，与“期记、记忆”凑足门槛。程序没有执行指令，但指令的文字影响了检索。`5e5ae38` 只在长查询仍有足够线索时去掉句首回忆语，保留“打开”、完整关键词和引号输入。试着用“我记得打开了一个文件”造一个不应删去“打开”的问题。用 [Q03 判据](../tests/retrieval.mjs) 和 `test_recall_preface_is_not_an_independent_article_clue` 检验正反两面。
+
+## 删除后，哪个库还能证明发生过删除
+
+同一台机器，删除甲站，搜索只剩乙站。停服务，只换回删除前的文章库。现在重建全文索引，应该找到几篇？
+
+<details>
+<summary>先判断是否该允许重建</summary>
+
+旧版 `762c159` 重新相信旧库里的访问和原文，重建后甲站也出现了。错在接入了失效的库。新版 `5e5ae38` 在[服务启动](../native/onceseen/service.py)核对[两份库的代次](../docs/architecture.md#本机怎样从清理中断恢复)，没有待办能解释错配时先拒绝接入。此时没资格用“查到零篇”代表成功。
+
+从[服务反例](../tests/test_service.py)的 `test_restoring_one_database_after_a_wipe_never_reattaches_old_data` 开始，核对原文件未被改写。再看 `test_process_exit_on_each_side_of_article_commit_resumes_the_same_wipe`，分别在删除事务提交前后强制结束进程。恢复后都要验证甲站已消失、乙站还在。
+
+</details>
+
+把两份库一起退回旧版，什么信息还能让程序区分“从未删除”和“删过又被还原”？再试一个条件，清理时保留的另一篇原文本身损坏。哪些操作必须继续拒绝，哪个入口可以在二次确认后扩大范围？对照独立教材 `JOURNAL.md#library-generation` 与[删除验收](../docs/privacy.md#删除怎样验收)。
+
 ## 只换一个条件，判断还成立吗
 
 | 现象 | 先查哪条证据 | 什么会改变判断 |
