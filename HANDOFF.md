@@ -1,14 +1,15 @@
 # OnceSeen 项目接续
 
-**2026-12-31 · 设计评审，等待明确开工。** 工作区有大量未跟踪材料，先按[现场检查](docs/workflow.md#先看现场)核对。当前没有产品代码、安装包或已同步的产品规格。未采集真实数据，未提交、推送或发布。
+**2026-12-31 · Windows 本机找回已开工。** 分支 `feat/recall-visited-article`，已按授权做本地提交。按[现场检查](docs/workflow.md#先看现场)复核当前分支与状态。未推送或发布。只处理隔离合成资料，未接真实站点、模型或云服务。
 
-## 获准后从哪里开始
+## 先看能运行的结果
 
-- 读[产品流程](docs/product.md)、[ADR 003](docs/decisions.md#adr-003-windows-交付方式)和[活动清单](openspec/changes/recall-visited-article/tasks.md)。`recall-visited-article` 从 1.1 开始，先冻结合成题和独立答案。扩展自带 React 整页，复用原生桥连接 Windows 打包 Python 服务，首轮不开本机网页端口。
-- [第一段演示](docs/roadmap.md#第一段演示怎样看)到 2.2，先让一篇文章可查、可回、可清。随后完整复验 [W01–W03](docs/evaluation.md#本机入口的拒绝测试)，尤其是断桥期间已撤权再授。尚未验证安装、权限、删除残留和双安装收益。
+- [运行说明和原始记录](docs/development.md)包含构建、试验包、常规包与卸载入口。已有依赖和测试包时双击 [tools/demo.cmd](tools/demo.cmd)。演示用临时 Chrome 和独立库，不要先安装常规包。演示入口自检、两站回源和改稿对照已经跑通。工具栏弹窗在实测构建上缺少发送者文档编号，必须按真实弹窗上下文验证。
+- [清单](openspec/changes/recall-visited-article/tasks.md)已完成 1.1、1.3、2.2，现行规格尚未同步。先读[工程反例](learning/README.md)和[授权边界](docs/privacy.md)。打包测试与真实系统提示分开验，不能将自动确认的测试包拿去安装。
 
-## 哪些证据可以沿用
+## 接下来优先做什么
 
-- [工程检查](docs/workflow.md#检查覆盖)覆盖结构与样本一致性。产品题均待实跑。[双字查询探针](docs/research/retrieval.md#为什么不能直接启用全文搜索)只测了 SQLite CLI，需在打包运行时复验。
-- [AgentFlow 契约](docs/integrations/agentflow.md#版本与可复现边界)已核对 `218afc0` 及远端评审分支，未安装或联调。等本机有独立只读候选后另立对照，主动深搜按[路线](docs/roadmap.md)单独验收。
-- [工程案例](learning/README.md)和[独立教材](docs/README.md#学习入口)已对齐首日、同文错引和撤权反例。离线页由书稿生成，Git 忽略。正式课堂与线上网站未变。
+1. 在可用的干净 Windows 普通账户或隔离虚拟机走 1.2 与 2.1。用常规包核对安装、真实配对、浏览器逐站允许与拒绝、冷启动资源、第二配置文件、锁屏恢复、升级与卸载。当前开发机的自动化替代了部分系统提示，未覆盖完整流程。
+2. 按[W01–W03](docs/evaluation.md#本机入口的拒绝测试)补 2.3 和第 3 组。优先断桥撤权后重授、真实开始菜单清除、重定向与迟到、磁盘写入失败、重建和残留。仍是明文合成库。实际安装收益待对照。
+3. [平台交付对照](openspec/changes/verify-recall-delivery/proposal.md)仅已提案，按[接入契约](docs/integrations/agentflow.md)独立启动。平台 `218afc0` 只读核对，未构建、安装或联调。普通搜索保持离线独立。后续深搜另验。
+4. [独立教材](docs/README.md#学习入口)已加入 `de4c0e6` 的跨段与版本判断，重建了本机离线页。后续检索规则变化见[工程案例](learning/README.md#为什么第三条不该出现)。未改变正式课堂、其他课程或部署。

@@ -6,6 +6,7 @@
 
 | 要判断什么 | 从这里查 |
 | --- | --- |
+| 怎样跑演示、构建、测试和卸载 | [Windows 开发与试验](development.md) |
 | 谁需要、能找什么、何时停止 | [用户流程](product.md) · [开发顺序](roadmap.md) |
 | 哪些已确认，为什么这样选 | [决策与改判条件](decisions.md) |
 | 本机组件和云端 Agent 各管什么 | [部署与查询](architecture.md) · [逐轮协议和预算](architecture.md#主动深搜的逐轮协议) |
@@ -14,7 +15,7 @@
 | 平台实际能力、安装与恢复 | [AgentFlow 契约](integrations/agentflow.md) |
 | 最近完成什么，怎样继续 | [短交接](../HANDOFF.md) · [协作约定](../AGENTS.md) · [工作流](workflow.md) |
 
-**首项本机找回，尚未实施。** [提案](../openspec/changes/recall-visited-article/proposal.md)定范围，[场景](../openspec/changes/recall-visited-article/specs/article-recall/spec.md)定可见行为，[设计](../openspec/changes/recall-visited-article/design.md)说明实现边界，[任务](../openspec/changes/recall-visited-article/tasks.md)记录每步交付。
+**首项本机找回正在实施。** [提案](../openspec/changes/recall-visited-article/proposal.md)定范围，[场景](../openspec/changes/recall-visited-article/specs/article-recall/spec.md)定可见行为，[设计](../openspec/changes/recall-visited-article/design.md)说明实现边界，[任务](../openspec/changes/recall-visited-article/tasks.md)记录每步交付。
 
 ## 研究依据
 
