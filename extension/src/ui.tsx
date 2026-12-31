@@ -166,22 +166,35 @@ function Grant({ site, busy, popup }: { site: Site, busy?: boolean, popup: boole
   </button>
 }
 
+function RetryCapture({ site, busy }: { site: Site, busy?: boolean }) {
+  return <button className="soft" data-testid={"retry-" + site.host} disabled={busy}
+    aria-label={"重试准备 " + site.host} onClick={() => send({ type: "prepare", host: site.host })}>
+    <RotateCw />重试准备
+  </button>
+}
+
 function SiteRow({ site, busy, confirm, paused }: {
   site: Site, busy?: boolean, confirm: Confirm, paused: boolean,
 }) {
   const held = needsConfirmation(site)
   return <div className="site" data-testid={"site-" + site.host}
-    data-enabled={site.enabled} data-held={held} data-count={site.enabled ? site.count : undefined}>
+    data-enabled={site.enabled} data-held={held} data-capture={site.capture}
+    data-count={site.enabled ? site.count : undefined}>
     <div>
       <strong><bdi>{site.host}</bdi></strong>
       {held ? <>
         <span className="conflict">需确认</span>
         <p className="fine">无法确认断开期间的站点权限是否一直有效。本站记录已锁定，你可以继续使用未过期的记录，或清除本站副本。</p>
-      </> : <div className="fine">{!site.enabled ? "未授权" : paused ? "已暂停" :
-        site.since != null ? day.format(site.since) + " 起" : "已授权"}
+      </> : <div className="fine" role="status">{site.removing ? "正在清理记录并移除站点权限…" :
+        !site.enabled ? "未授权" :
+        site.capture === "preparing" ? "准备中，请稍候" :
+        site.capture === "failed" ? "已授权，暂时无法记录新文章" :
+        paused ? "已暂停" : site.count && site.since != null ? day.format(site.since) + " 起" : "已就绪"}
         {site.enabled && site.count != null && " · " + site.count + " 条"}</div>}
+      {site.capture === "failed" && <p>已有记录仍可查。重试成功后请重新打开文章。</p>}
     </div>
-    {!site.enabled && <Grant site={site} busy={busy} popup={false} />}
+    {!site.enabled && !site.removing && <Grant site={site} busy={busy} popup={false} />}
+    {site.capture === "failed" && <RetryCapture site={site} busy={busy} />}
     {(site.enabled || held) && <button className={held ? "danger" : "plain"} disabled={busy}
       data-testid={"revoke-" + site.host} aria-label={"忘记 " + site.host}
       onClick={() => confirm({
@@ -276,6 +289,7 @@ function Matches({ answer, state, available, reset }: {
   const gaps = answer.pausedHosts
   const week = period === "week" || period === "prefer"
   const noRecords = available.every(site => site.count === 0)
+  const unavailable = available.filter(site => site.capture !== "ready")
   const late = start == null ? [] : available.filter(site => site.since != null && site.since > start)
   if (answer.guidance === "choosePeriod") {
     return <Empty kind="refine" title="请选择一个查找时段"
@@ -322,12 +336,14 @@ function Matches({ answer, state, available, reset }: {
     </p>}
     {!cards.length ? <Empty kind={uncovered ? "uncovered" : "no-match"}
       title={uncovered ? (week && !gaps ? "当前可查站点上周还没开始记录" : "这段时间没有可查记录") :
+        noRecords ? "当前范围内还没有记录" :
         gaps ? "现有记录中没有匹配的文章" : "已查找，没有匹配的文章"}
       text={uncovered ? (gaps ? (late.length ? "本次授权前的访问没有补录，授权后一直暂停记录。" :
         "这段时间一直暂停记录。") + "可以去掉时间限制，查找其他时段的记录。" :
         "可以去掉时间限制，查找已有记录。") :
-        noRecords && state.paused ? "当前可查范围内还没有记录。恢复记录后，请在前台重新打开受支持的文章。" :
-        noRecords ? "当前范围内还没有记录。曾见只记录首次授权后在前台新打开的文章，请重新打开受支持的文章。" :
+        noRecords && unavailable.length ? "请先确认站点已就绪，再重新打开文章。" :
+        noRecords && state.paused ? "恢复记录后，请在前台重新打开受支持的文章。" :
+        noRecords ? "曾见只记录授权并准备好之后的新访问。请在前台重新打开受支持的文章。" :
         "试试标题中的词或文中原句。未记录的页面无法查找。"}
     /> : <>
       {ambiguous && cards.length > 1 && <p className="message"><CircleAlert />有多篇文章符合线索，
@@ -348,6 +364,7 @@ function Finder({ state, confirm }: { state: State, confirm?: Confirm }) {
   const [submitted, setSubmitted] = useState(false)
   const available = state.sites.filter(s => s.enabled && (!popup || s.host === state.current))
   const selected = available.filter(s => !host || s.host === host)
+  const failed = selected.filter(s => s.capture === "failed")
   const enabled = selected.length > 0
   const held = !popup && state.sites.some(needsConfirmation)
   const ready = enabled && !busy && !!query.trim()
@@ -427,6 +444,10 @@ function Finder({ state, confirm }: { state: State, confirm?: Confirm }) {
         <section className="results" aria-label="查找结果" aria-busy={busy}
           data-testid="results" data-period={active ? result.period : undefined}>
           <Messages state={state} />
+          {!popup && failed.length > 0 && <p role="status" className="message warning">
+            <CircleAlert /><span>{failed.map(s => s.host).join("、")} 暂时无法记录新文章或核实原段。
+              可查已有记录，请在「记录站点」中重试准备。</span>
+          </p>}
           {!popup && state.error && submitted && available.length > 1 &&
             <p className="result-hint">可以选择其他站点，再点「查找」单独查询。</p>}
           {!popup && enabled && available.length < state.sites.length && <p role="status" className="message">
@@ -514,6 +535,25 @@ function ConfirmationDialog({ action, dismiss }: { action: Confirmation, dismiss
   </dialog>
 }
 
+function Visit({ state, site }: { state: State, site: Site }) {
+  if (site.capture === "failed") return <div className="message warning recovery">
+    <CircleAlert /><p>暂时无法记录新文章或核实原段。已有记录仍可查。</p>
+    <RetryCapture site={site} busy={state.busy} />
+  </div>
+  const visit = state.visit
+  return <p className="capture" role="status" data-testid="visit" data-visit={visit}>
+    {site.capture === "preparing" ? "正在准备记录，请稍候。" :
+      state.paused ? "已暂停记录，仅查本站已有记录。" :
+      visit === "saved" ? <><Check />已记录，可在本站查找标题或原句。</> :
+      visit === "checking" ? "正在核实，尚未确认保存。" :
+      visit === "skipped" ? "未记录。未能确认页面符合公开文章格式并保持在前台。" :
+      visit === "unconfirmed" ? "未确认保存。请检查连接和本机存储，再查找原句。" :
+      visit === "outside" ? "此地址不在公开文章范围内，仅查本站已有记录。" :
+      visit === "verification" ? "本次打开仅核实原段，没有新增记录。" :
+      "未确认本页已记录。请在前台重新打开受支持的文章，当前页不会补录。"}
+  </p>
+}
+
 function Popup({ state }: { state: State }) {
   const site = state.sites.find(s => s.host === state.current)
   if (!site) return <main className="welcome">
@@ -524,7 +564,7 @@ function Popup({ state }: { state: State }) {
   </main>
   return <main className="site-popup">
     <h1><Globe2 /><bdi>{site.host}</bdi></h1>
-    {needsConfirmation(site) ? <>
+    {site.removing ? <p role="status">正在清理记录并移除站点权限…</p> : needsConfirmation(site) ? <>
       {(state.error || state.repair) && <Messages state={state} />}
       <p className="message warning" role="status"><LockKeyhole />
         本站记录已锁定，请打开「完整搜索」确认权限或忘记本站。
@@ -535,11 +575,7 @@ function Popup({ state }: { state: State }) {
       <Consent paused={state.paused} />
       <Grant site={site} busy={state.busy} popup />
     </> : <>
-      <p className="capture">
-        {state.paused ? "已暂停记录，仅查本站已有记录。" :
-          state.saved ? <><Check />已记录，仅在本站查找</> :
-          "仅查本站。下次在前台打开受支持的文章后才能确认记录。"}
-      </p>
+      <Visit state={state} site={site} />
       <Finder state={state} />
     </>}
   </main>

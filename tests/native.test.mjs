@@ -85,7 +85,7 @@ function fixture(t) {
     dropReply() { drop = true },
     async worker({ restart = false } = {}) {
       if (restart) storage.session = area()
-      const link = new Native(() => {})
+      const link = new Native(() => {}, async () => {})
       await link.connect()
       return link
     }
@@ -120,7 +120,7 @@ test('明确解绑清空后用同一配置重新配对，不能继承旧站点�
 test('库不可用时结束失败的握手，重试从新连接的序号零开始', async t => {
   const f = fixture(t)
   let closed = 0
-  const link = new Native(() => closed++)
+  const link = new Native(() => closed++, async () => {})
   f.failHandshake()
   await assert.rejects(link.connect(), e => e instanceof Refused && e.message === 'storage')
   assert.equal(closed,1)
@@ -264,7 +264,7 @@ test('验权中途撤销或确认站点，正在处理的请求不得借用新�
 
 test('启动仍在排队时锁定，旧启动不发握手，新启动可用', async t => {
   const f = fixture(t)
-  const link = new Native(() => {})
+  const link = new Native(() => {}, async () => {})
   const pending = link.connect()
   link.close()
   await assert.rejects(pending, Disconnected)

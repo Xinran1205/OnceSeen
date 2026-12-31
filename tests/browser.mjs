@@ -11,12 +11,13 @@ import { assertFirstDay, assertHardWeek, assertRecall, routeArticles, scenario, 
 const { chromium } = createRequire(new URL('../extension/package.json', import.meta.url))('playwright')
 const [extension, data, name, mode, profile, evidence] = process.argv.slice(2)
 const resume = mode === '--resume'
-const demo = mode === '--demo'
+const demo = mode === '--demo' || mode === '--first'
+const firstWalkthrough = mode === '--first' || mode === '--check-first'
 const trial = {run:randomUUID(), name, fixture:2, queries:[], opens:[]}
 const retrieval = ['Q03','Q04','Q07','Q13a','Q13b','Q13c','Q14'].includes(name)
 const lifecycle = ['Q10','Q11','Q11b','Q16'].includes(name)
 const recovery = ['Q12','Q12b','Q12c','W02'].includes(name)
-const permissions = ['W01a','W01b','W01c','W01d'].includes(name)
+const permissions = ['W01a','W01b','W01c','W01d','W01e','W01f'].includes(name)
 assert.ok(extension && data && (retrieval || lifecycle || permissions || recovery ||
   ['Q00','Q01','Q02','Q02b','Q09','Q17','Q17b','W03'].includes(name)),
   'node tests/browser.mjs <extension dir> <test-data dir> <case>')
@@ -127,15 +128,16 @@ try {
   }
   const count = async host => Number(await ui('site-' + host).getAttribute('data-count'))
   const expectCount = (host, n) => app.locator(
-    `[data-testid="site-${host}"][data-enabled="true"][data-count="${n}"]`
+    `[data-testid="site-${host}"][data-enabled="true"][data-capture="ready"][data-count="${n}"]`
   ).waitFor({ state: 'attached' })
 
   async function grant(host, choice = 'allow') {
+    await app.locator(`[data-testid="grant-${host}"]:enabled`).waitFor()
     const permission = () => popup.evaluate(host =>
       chrome.permissions.contains({origins:['https://' + host + '/*']}), host)
     const prior = await permission()
     if (prior) {
-      assert.ok(resume || demo || mode === '--check-demo', '新配置不能预授主机权限')
+      assert.ok(resume || mode === '--demo' || mode === '--check-demo', '新配置不能预授主机权限')
       return click('grant-' + host)
     }
     await click('grant-' + host)
@@ -200,12 +202,21 @@ try {
   const first = name === 'Q00'
   const counts = new Map([['alpha.test', 0]])
   let binding
-  if (!resume) await seed()
+  if (!resume && name !== 'W01e') await seed()
   async function seed() {
     if (first) await visit(plan.visits[0])
     else counts.set('beta.test', 0)
     await app.bringToFront()
     await clock(plan.grantAt)
+    if (firstWalkthrough) {
+      assert.equal(await popup.evaluate(async () => (await chrome.permissions.getAll()).origins.length),0)
+      assert.deepEqual(site.opened,[plan.pages.A1.url])
+      assert.ok(await ui('query').isDisabled())
+      assert.equal(await ui('card').count(),0)
+      await capture(app,'first')
+      console.log('空库演示。允许 alpha.test，等「已就绪」后搜“记忆”。切到文章标签刷新一次，再搜同一个词。关闭完整搜索页结束，最长 10 分钟。')
+      if (demo) return
+    }
     if (first) await grant('alpha.test','deny')
     for (const host of counts.keys()) {
       await grant(host)
@@ -225,12 +236,18 @@ try {
       await source.bringToFront()
       await source.waitForFunction(() => document.hasFocus())
       assert.equal(await empty(plan.query, 'auto'), 'no-match')
+      assert.match(await ui('no-match').innerText(),/还没有记录/)
+      assert.doesNotMatch(await ui('no-match').innerText(),/已查找/)
       beforeCount = await count('alpha.test')
     }
     if (name === 'Q11b') return
     for (const event of plan.visits) {
       if (event.at < plan.grantAt) continue
-      await visit(event)
+      if (firstWalkthrough) {
+        await clock(event.at)
+        await source.bringToFront()
+        await source.reload()
+      } else await visit(event)
       if (event.page !== 'X1') {
         const host = new URL(plan.pages[event.page].url).hostname
         counts.set(host, counts.get(host) + 1)
@@ -247,6 +264,7 @@ try {
         previousWeek: await empty(plan.hardQuery, 'week'),
         today: await empty('量子传感器', 'today')
       })
+      assert.match(await ui('no-match').innerText(),/已查找，没有匹配/)
     } else {
       assert.equal(await empty('蓝杉九四七', 'all'), 'no-match', '排除页不能进入结果')
     }
@@ -271,7 +289,14 @@ try {
     assert.equal(site.opened.length, 0, '文中指令不得触发导航')
   }
 
-  if (demo || mode === '--check-demo') {
+  async function waitForExit() {
+    if (!app.isClosed()) await app.waitForEvent('close', {timeout:600_000}).catch(e => {
+      if (e.name !== 'TimeoutError' && !app.isClosed()) throw e
+    })
+  }
+  if (mode === '--first') {
+    await waitForExit()
+  } else if (mode === '--demo' || mode === '--check-demo') {
     const revised = '改稿将长期记忆分为四类。'
     const {url,p2} = plan.pages.B1
     site.show({...plan.pages.B1, p2:revised})
@@ -316,9 +341,7 @@ try {
       assert.deepEqual(errors,[])
       setTimeout(() => void app.close(), 300)
     }
-    await app.waitForEvent('close', {timeout:600_000}).catch(e => {
-      if (e.name !== 'TimeoutError' && !app.isClosed()) throw e
-    })
+    await waitForExit()
   } else if (name === 'Q02b') {
     const {checkVersions} = await import('./landing.mjs')
     await checkVersions({context,popup,app,source,site,plan,search,click,ui,expectCount,capture})
@@ -338,9 +361,8 @@ try {
         assert.equal((await ui('results').innerText()).includes('哪个站点'), !host)
         assert.equal(await ui('query').inputValue(),plan.query)
       }
-      await click('revoke-beta.test')
-      await click('confirm')
-      await app.locator('[data-testid="site-beta.test"][data-enabled="false"]').waitFor()
+      const {forgetBeforeGrant} = await import('./permission_lifecycle.mjs')
+      await forgetBeforeGrant({context,app,ui,click})
       await grant('beta.test')
       await expectCount('beta.test',0)
       assert.deepEqual((await search('长期记忆','week')).map(c => c.url),['https://alpha.test/articles/17'])
@@ -359,6 +381,12 @@ try {
   } else if (lifecycle) {
     const {checkLifecycle} = await import('./lifecycle.mjs')
     await checkLifecycle({name,context,app,popup,source,site,plan,search,empty,ui,click,expectCount,clock,grant,visit})
+  } else if (name === 'W01e') {
+    const {checkFirstVisit} = await import('./first_visit.mjs')
+    await checkFirstVisit({context,app,popup,source,site,plan,search,empty,ui,click,expectCount,grant,capture})
+  } else if (name === 'W01f') {
+    const {checkRevokedBody} = await import('./permission_lifecycle.mjs')
+    await checkRevokedBody({context,app,popup,source,site,plan,search,empty,ui,click,expectCount,grant})
   } else if (permissions) {
     const {checkPermissions} = await import('./permission_lifecycle.mjs')
     await checkPermissions({name,resume,context,app,popup,source,site,plan,search,empty,ui,click,expectCount,
@@ -379,7 +407,7 @@ try {
   assert.deepEqual(errors, [], '页面脚本异常')
   if (binding) writeFileSync(join(evidence,name + '.json'),JSON.stringify(await binding.finish()),{flag:'wx'})
   console.log(JSON.stringify(trial))
-  console.log(name, mode || '', '通过')
+  console.log(name, mode || '', demo ? '演示结束' : '通过')
 
   async function checkRecovery() {
     const a = 'https://alpha.test/articles/17'

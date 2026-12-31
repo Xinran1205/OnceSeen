@@ -265,16 +265,19 @@ def _message(text, confirm=False):
 def install_ui():
     try:
         target, menu = _locations()
-        if not _message("仅供合成文章试验。为当前用户安装本机程序并登记 Chrome 和 Chromium 宿主？"
-                        "\n不会更改浏览器设置。扩展需要另行加载。", True):
+        if not _message("仅供合成文章试验。要为当前用户安装本机程序并登记 Chrome 和 Chromium 宿主吗？"
+                        "\n安装不会更改浏览器设置。首次使用需另行加载扩展。", True):
             return 0
         _install(Path(sys.executable).parent, target, menu)
-        _message("本机程序已安装。请只在独立的 Chrome 测试配置文件中启用开发者模式，"
-                 "点击「加载已解压的扩展程序」并选择以下文件夹。\n\n" + str(target / "extension") +
-                 "\n\n维护和卸载入口已加入开始菜单。")
+        _message("本机程序已安装。维护和卸载入口已加入开始菜单。"
+                 "\n\n首次使用时，请在独立的 Chrome 测试配置中打开 chrome://extensions，启用开发者模式，"
+                 "点击「加载已解压的扩展程序」并选择以下文件夹。\n" + str(target / "extension") +
+                 "\n从工具栏打开曾见，核对配对码，再逐站授权。"
+                 "\n\n若重装时保留了配对，请继续使用原 Chrome 测试配置和扩展，按提示确认站点权限。")
         return 0
     except FileExistsError:
-        _message("检测到已有目录、快捷方式或同名宿主。请核对原安装，不支持覆盖升级。")
+        _message("检测到已有目录、快捷方式或同名宿主，不支持覆盖升级。请核对原安装。"
+                 "\n若已安装并配对，请从原 Chrome 测试配置的工具栏打开曾见。")
     except Exception:
         _message("安装未完成，请核对目录权限、扩展身份与安装包。自动化测试包不可安装。")
     return 1
@@ -465,9 +468,12 @@ def uninstall_ui():
         target, menu = _locations()
         if Path(sys.executable) != target / EXE:
             raise ValueError("请从已安装的程序卸载。")
-        if not _message("卸载将移除试验程序、宿主注册和快捷方式。"
-                        "\n本机资料、配对设置和浏览器扩展不会自动清除。需要清除时，请先取消并从开始菜单打开试验维护。"
-                        "\n\n请先移除试验扩展，关闭浏览器并等待 10 秒。确认继续卸载？", True):
+        if not _message("卸载将移除试验程序、宿主注册和快捷方式，保留本机记录和配对。"
+                        "\n\n若要重装，请保留原 Chrome 测试配置和扩展。移除扩展可能丢失配对凭据。"
+                        "请在重装完成后再打开该配置。"
+                        "\n\n若要一并清除记录和配对，请先选「否」，从开始菜单打开「曾见 · 合成试验维护」，"
+                        "选择「解除配对并清空全部记录」。确认清理成功后，再移除扩展并重新卸载。"
+                        "\n\n请关闭试验浏览器和维护窗口，等待 10 秒。确认卸载本机程序？", True):
             return 0
         # The installed shortcut starts in target. Release our own working
         # directory before checking for other processes holding it open.

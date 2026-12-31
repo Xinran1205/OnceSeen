@@ -72,6 +72,52 @@ class InstallTests(unittest.TestCase):
         self.exe.write_bytes(b"not an executable")
         (self.source / "unrelated.txt").write_bytes(b"outside")
 
+    def test_install_distinguishes_first_use_reinstall_and_existing_program(self):
+        with (patch.object(install, "_locations", return_value=(self.target, self.menu)),
+              patch.object(install.sys, "executable", str(self.exe)),
+              patch.object(install.win32api, "MessageBox", return_value=win32con.IDNO) as box):
+            self.assertEqual(install.install_ui(), 0)
+            self.assertIn("合成文章试验", box.call_args.args[1])
+            self.assertFalse(self.target.exists())
+            self.assertFalse(self.menu.exists())
+            self.assertEqual(self.registry.entries, self.initial)
+
+            box.return_value = win32con.IDYES
+            self.assertEqual(install.install_ui(), 0)
+            instructions = box.call_args.args[1]
+            self.assertIn("独立的 Chrome 测试配置", instructions)
+            self.assertIn(str(self.target / "extension"), instructions)
+            self.assertIn("核对配对码", instructions)
+            self.assertIn("原 Chrome 测试配置和扩展", instructions)
+
+            before = self.registry.entries.copy()
+            self.assertEqual(install.install_ui(), 1)
+            self.assertIn("不支持覆盖升级", box.call_args.args[1])
+            self.assertIn("原 Chrome 测试配置", box.call_args.args[1])
+            self.assertEqual(self.registry.entries, before)
+
+    def test_declining_uninstall_preserves_program_maintenance_pairing_and_records(self):
+        install._install(self.source, self.target, self.menu)
+        (self.base / "data").write_bytes(b"synthetic pairing and records")
+        before = {p: p.read_bytes() for p in install._files(self.base)}
+        keys = self.registry.entries.copy()
+        with (patch.object(install, "_locations", return_value=(self.target, self.menu)),
+              patch.object(install.sys, "executable", str(self.target / install.EXE)),
+              patch.object(install.win32api, "MessageBox", return_value=win32con.IDNO) as box,
+              patch.object(install, "_uninstall") as remove):
+            self.assertEqual(install.uninstall_ui(), 0)
+            remove.assert_not_called()
+        box.assert_called_once()
+        _, text, _, flags = box.call_args.args
+        self.assertEqual(flags, win32con.MB_YESNO | win32con.MB_DEFBUTTON2)
+        self.assertIn("保留原 Chrome 测试配置和扩展", text)
+        self.assertNotIn("先移除试验扩展", text)
+        self.assertIn("先选「否」", text)
+        self.assertIn("曾见 · 合成试验维护", text)
+        self.assertLess(text.index("解除配对并清空全部记录"), text.index("再移除扩展"))
+        self.assertEqual(self.registry.entries, keys)
+        self.assertEqual({p: p.read_bytes() for p in install._files(self.base)}, before)
+
     def test_disposable_registration_restores_on_exception(self):
         with self.assertRaisesRegex(RuntimeError, "browser closed"):
             with install.temporary_registration(self.exe, ORIGIN) as path:

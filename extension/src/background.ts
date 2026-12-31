@@ -1,9 +1,9 @@
-import {sites, type Command, type State} from './client'
-import {id, Native, origin, permitted, Refused} from './native'
+import {sites, type Capture, type Command, type State} from './client'
+import {id, Native, origin, Refused} from './native'
 
 type View = {
   port:chrome.runtime.Port; key:string; popup:boolean; tab?:number; state:State; bound:boolean
-  expires?:number; timer?:ReturnType<typeof setTimeout>
+  outside?:boolean; expires?:number; timer?:ReturnType<typeof setTimeout>
 }
 type Pending = {key:string; url:string; host:string; tab:number; stamp:number; doc?:string}
 const article = /^https:\/\/(alpha\.test|beta\.test)\/articles\/[0-9]{1,16}$/
@@ -11,7 +11,9 @@ const siteOf = (url?:string) => /^https:\/\/(alpha\.test|beta\.test)\//.exec(url
 const views = new Set<View>()
 const launched = new Map<number,number>()
 const tracked = new Map<number,string>()
-const saved = new Map<number,string>()
+const visits = new Map<number,State['visit']>()
+const capture = new Map<string,{epoch:string; state:Capture}>()
+const removing = new Set<string>()
 let pending: Pending | undefined
 let landing: {host:string; value: State['landing']} | undefined
 let status: Pick<State,'paused'|'sites'> = {paused:false,sites:[]}
@@ -31,7 +33,7 @@ function invalidate(notify = true) {
   stamp++
   pending = undefined
   landing = undefined
-  saved.clear()
+  visits.clear()
   for (const [tab, documentId] of tracked) {
     void chrome.tabs.sendMessage(tab,{type:'reset'},{documentId}).catch(() => {})
   }
@@ -43,14 +45,21 @@ function invalidate(notify = true) {
     v.state.repair = false
     v.state.notice = undefined
     v.state.error = undefined
-    v.state.saved = false
+    v.state.visit = undefined
     if (notify) post(v)
   }
+}
+
+function disableSite(host:string) {
+  capture.delete(host)
+  status.sites = status.sites.map(s => s.host === host ? {host,enabled:false} : s)
+  invalidate()
 }
 
 const link = new Native(() => {
   status = {paused:false,sites:[]}
   revision = -1
+  capture.clear()
   launched.clear()
   invalidate(false)
   for (const v of views) {
@@ -60,6 +69,12 @@ const link = new Native(() => {
     post(v)
     if (end) retire(v)
   }
+}, checkScreen, host => {
+  disableSite(host)
+  runBackground(async () => {
+    await sync()
+    await scripts()
+  })
 })
 
 // onStateChanged is asynchronous. Check again at the point of use, and never
@@ -93,14 +108,33 @@ function retire(v:View) {
   v.port.disconnect()
 }
 
+function readiness(host:string):Capture {
+  const registration = capture.get(host)
+  return registration && registration.epoch === link.grants[host] ? registration.state : 'preparing'
+}
+
+function enabled(host:string, epoch:string) {
+  return !!epoch && link.grants[host] === epoch && status.sites.some(s => s.enabled && s.host === host)
+}
+
+async function confirmSite(host:string, epoch:string, session:number) {
+  if (!enabled(host,epoch)) return false
+  const allowed = await link.permitted(host)
+  await checkScreen(session)
+  return allowed && enabled(host,epoch)
+}
+
 function post(v:View, update:Partial<State> = {}) {
   if (!views.has(v)) return
   const current = v.state.current
   const valid = link.port && link.paired && v.bound && !locked
   v.state = {...v.state,...update, connected:!!link.port, paired:!!valid,
     paused:valid && status.paused || false,
-    sites:valid ? status.sites.filter(s => !v.popup || s.host === current) : [],
-    saved:valid && !!v.tab && saved.has(v.tab),
+    sites:valid ? status.sites.filter(s => !v.popup || s.host === current)
+      .map(s => removing.has(s.host) ? {host:s.host,enabled:false,removing:true}
+        : s.enabled ? {...s,capture:readiness(s.host)} : s) : [],
+    visit:valid && v.tab && current && link.grants[current]
+      ? v.outside ? 'outside' : visits.get(v.tab) : undefined,
     landing:valid && (!v.popup || landing?.host === current) ? landing?.value : undefined,
   }
   if (!valid) discardResult(v)
@@ -127,7 +161,9 @@ async function sync() {
   const changed = reply.revision !== revision ||
     reply.sites.some(site => status.sites.some(old => old.host === site.host &&
       (old.enabled !== site.enabled || (old.count ?? 0) > (site.count ?? 0))))
-  status = {sites:reply.sites.map(s => ({...s,held:!!link.held[s.host]})), paused:!!reply.paused}
+  // A status response already in flight cannot reopen a revoked source.
+  status = {sites:reply.sites.map(s => s.enabled && !link.grants[s.host]
+    ? {host:s.host,enabled:false} : {...s,held:!!link.held[s.host]}), paused:!!reply.paused}
   revision = reply.revision
   if (changed) invalidate()
   for (const v of views) post(v)
@@ -136,30 +172,64 @@ async function sync() {
 // Startup, a permission event and a settings action can converge on the
 // same host. Re-read the registrations after the previous update settles.
 let registrations = Promise.resolve()
-function scripts() {
-  registrations = registrations.then(updateScripts, updateScripts)
+function scripts(retry?:string) {
+  const session = link.session
+  const update = async () => {
+    for (const host of sites) {
+      link.requireSession(session)
+      await prepare(host,session,retry === host)
+    }
+  }
+  registrations = registrations.then(update, update)
   return registrations
 }
 
-async function updateScripts() {
-  const registered = await chrome.scripting.getRegisteredContentScripts()
-  for (const host of sites) {
-    const name = 'observe-' + host.split('.')[0]
-    const enabled = status.sites.some(s => s.enabled && s.host === host) && await permitted(host)
-    if (registered.some(s => s.id === name)) {
-      if (!enabled) await chrome.scripting.unregisterContentScripts({ids:[name]})
-    } else if (enabled) {
+// The native grant authorizes existing records. It cannot promise that Chrome
+// will inject our script into the next document. Keep failures host-local.
+async function prepare(host:string, session:number, retry:boolean) {
+  const name = 'observe-' + host.split('.')[0]
+  const epoch = link.grants[host]
+  const publish = (state:Capture) => {
+    if (capture.get(host)?.epoch === epoch && readiness(host) === state) return
+    capture.set(host,{epoch,state})
+    for (const v of views) {
+      if (!v.popup || v.state.current === host) post(v,state === 'ready' ? {} : {notice:undefined})
+    }
+  }
+  if (enabled(host,epoch) && readiness(host) === 'failed' && !retry) return
+  if (!enabled(host,epoch)) capture.delete(host)
+  else if (retry) publish('preparing')
+  try {
+    const registered = await chrome.scripting.getRegisteredContentScripts({ids:[name]})
+    link.requireSession(session)
+    const found = registered.some(s => s.id === name)
+    if (!await confirmSite(host,epoch,session)) {
+      if (found) await chrome.scripting.unregisterContentScripts({ids:[name]})
+      return
+    }
+    if (!found) {
+      publish('preparing')
       await chrome.scripting.registerContentScripts([{
         id:name, matches:['https://' + host + '/articles/*'], js:['content.js'],
         allFrames:false, runAt:'document_start', persistAcrossSessions:true,
       }])
+      if (!await confirmSite(host,epoch,session)) {
+        await chrome.scripting.unregisterContentScripts({ids:[name]})
+        return
+      }
     }
+    publish('ready')
+  } catch {
+    link.requireSession(session)
+    if (await confirmSite(host,epoch,session)) publish('failed')
   }
 }
 
 async function bind(v:View) {
   if (!views.has(v) || v.bound || !link.paired) return
+  const session = link.session
   await link.call('bind',{view:v.key,scope:v.popup ? v.state.current || '' : '*'})
+  await checkScreen(session)
   if (!views.has(v)) {
     await link.call('release',{view:v.key})
     return
@@ -177,6 +247,7 @@ async function start(v:View) {
     link.requireSession(session)
     v.tab = current?.id
     v.state.current = siteOf(current?.url)
+    v.outside = !article.test(current?.url || '')
   }
   if (!views.has(v)) return
   await link.connect()
@@ -207,14 +278,15 @@ async function open(v:View,key:string) {
   if (!selected || (v.expires ?? 0) <= performance.now()) throw new Refused()
   const before = stamp
   const session = link.session
-  const reply = await link.call('open',{key,view:v.key})
+  const reply = await link.call('open',{key,view:v.key},() => before === stamp)
   const target = reply.url
   const host = siteOf(target)
   if (!target || !host || selected.url !== target || !article.test(target)) throw new Refused()
-  link.requireSession(session)
-  const tab = await blankTab()
   await checkScreen(session)
-  if (!await permitted(host) || before !== stamp || !link.paired) throw new Refused()
+  const tab = await blankTab()
+  const allowed = await link.permitted(host)
+  await checkScreen(session)
+  if (!allowed || before !== stamp || !link.paired) throw new Refused()
   landing = undefined
   const item = pending = {key,url:target,host,tab,stamp}
   setTimeout(() => notifyLanding(item,'unknown'), 14000)
@@ -267,7 +339,8 @@ async function act(v:View, cmd:Command) {
       const before = stamp
       const started = performance.now()
       if (v.popup && cmd.restrictTo !== undefined) throw new Refused()
-      const reply = await link.call('search',{view,query:cmd.query,period:cmd.period,restrictTo:cmd.restrictTo})
+      const reply = await link.call('search',{view,query:cmd.query,period:cmd.period,restrictTo:cmd.restrictTo},
+        () => before === stamp && views.has(v))
       if (reply.result?.restrictTo !== cmd.restrictTo) throw new Refused()
       if (before === stamp && link.paired && views.has(v) && reply.ttlMs) {
         const deadline = v.expires = started + reply.ttlMs
@@ -285,18 +358,38 @@ async function act(v:View, cmd:Command) {
     } else if (cmd.type === 'open') {
       await open(v,cmd.key)
     } else {
+      let epoch
       if (cmd.type === 'grant') {
-        if (v.popup && (cmd.host !== v.state.current || link.held[cmd.host])) throw new Refused()
-        const epoch = await link.authorize(cmd.host)
+        if (removing.has(cmd.host) || (v.popup && (cmd.host !== v.state.current || link.held[cmd.host]))) throw new Refused()
+        epoch = await link.authorize(cmd.host)
         link.requireSession(session)
         await link.call('grant',{view,host:cmd.host,epoch})
+      } else if (cmd.type === 'prepare') {
+        if ((v.popup && cmd.host !== v.state.current) || !sites.includes(cmd.host) ||
+            readiness(cmd.host) !== 'failed') throw new Refused()
+        epoch = link.grants[cmd.host]
+        if (!epoch) throw new Refused()
       } else if (v.popup) throw new Refused()
       else if (cmd.type === 'revoke' && sites.includes(cmd.host)) {
-        invalidate()
-        await link.revoke(cmd.host)
+        // Invalidate at once, but never offer a new grant in a second view
+        // while the first view is still removing Chrome's old permission.
+        const host = cmd.host
+        if (removing.has(host)) throw new Refused()
+        removing.add(host)
+        try {
+          disableSite(host)
+          await link.revoke(host)
+          link.requireSession(session)
+          await sync()
+          link.requireSession(session)
+          await chrome.permissions.remove({origins:[origin(host)]})
+          link.requireSession(session)
+          if (await link.permitted(host)) throw new Refused()
+        } finally {
+          removing.delete(host)
+          for (const view of views) post(view)
+        }
         link.requireSession(session)
-        await sync()
-        await chrome.permissions.remove({origins:[origin(cmd.host)]})
       } else if (cmd.type === 'forget') {
         invalidate()
         await link.call('forget',{view,host:cmd.host,start:cmd.start,end:cmd.end,
@@ -307,11 +400,16 @@ async function act(v:View, cmd:Command) {
         await link.call('rebuild',{view})
       } else throw new Refused()
       await sync()
-      await scripts()
-      post(v,{notice:cmd.type === 'grant' ? status.paused
-        ? '已授权。恢复记录后请重新打开受支持的文章。'
-        : '已授权。请重新打开受支持的文章，当前页面不会补录。'
-        : cmd.type === 'rebuild' ? status.sites.some(s => s.held)
+      await scripts(cmd.type === 'prepare' ? cmd.host : undefined)
+      await checkScreen(session)
+      if (cmd.type === 'grant' || cmd.type === 'prepare') {
+        if (!epoch || readiness(cmd.host) !== 'ready' || !await confirmSite(cmd.host,epoch,session)) return
+        post(v,{notice:cmd.host + (status.paused
+          ? ' 已就绪。恢复记录后请重新打开受支持的文章。'
+          : ' 已就绪。请在前台重新打开受支持的文章，当前页面不会补录。')})
+        return
+      }
+      post(v,{notice:cmd.type === 'rebuild' ? status.sites.some(s => s.held)
           ? '已重建可查站点的索引。锁定的站点未处理。' : '索引已重建。'
         : cmd.type === 'pause' ?
           cmd.paused ? '记录已暂停，已有文章仍可查询。' : '已恢复记录，暂停期间不会补录。'
@@ -385,7 +483,13 @@ chrome.runtime.onConnect.addListener(port => {
 async function foreground(tab:number,url:string,host:string) {
   const current = await chrome.tabs.get(tab)
   return current.active && !current.incognito && current.url === url &&
-    (await chrome.windows.get(current.windowId)).focused && await permitted(host)
+    (await chrome.windows.get(current.windowId)).focused && await link.permitted(host)
+}
+
+function reportVisit(tab:number, documentId:string, value:State['visit']) {
+  if (tracked.get(tab) !== documentId) return
+  visits.set(tab,value)
+  for (const v of views) if (v.tab === tab) post(v)
 }
 
 async function arrive(sender:chrome.runtime.MessageSender) {
@@ -403,23 +507,31 @@ async function arrive(sender:chrome.runtime.MessageSender) {
   const before = stamp
   const session = link.session
   const version = revision
-  if (status.paused && !item || !status.sites.some(s => s.host === host && s.enabled)) return
+  const epoch = link.grants[host]
+  if (status.paused && !item || readiness(host) !== 'ready' ||
+      !status.sites.some(s => s.host === host && s.enabled)) return
   const valid = async () => {
+    const active = await foreground(tab,url,host)
     await checkScreen(session)
-    return await foreground(tab,url,host) && before === stamp &&
+    return active && before === stamp && readiness(host) === 'ready' &&
       link.paired && (!item || pending === item)
   }
   if (!await valid()) return
   tracked.set(tab,documentId)
+  reportVisit(tab,documentId,item ? 'verification' : 'checking')
   const target = {documentId}
   const page = await chrome.tabs.sendMessage(tab,{type:'observe'},target)
   if (!page || !await valid() || tracked.get(tab) !== documentId) {
     if (item) notifyLanding(item,'unknown')
+    else reportVisit(tab,documentId,'skipped')
     return
   }
   const args = {url,title:page.title,paragraphs:page.paragraphs}
+  const current = (proof:Readonly<Record<string,string>>) => !!epoch && proof[host] === epoch &&
+    before === stamp && tracked.get(tab) === documentId && readiness(host) === 'ready' &&
+    (item ? pending === item : !status.paused)
   if (item) {
-    const answer = await link.call('verify',{...args,key:item.key})
+    const answer = await link.call('verify',{...args,key:item.key},current)
     if (!await valid()) return
     let value = answer.landing
     if (value === 'located') {
@@ -428,10 +540,10 @@ async function arrive(sender:chrome.runtime.MessageSender) {
     }
     notifyLanding(item,value || 'unknown')
   } else {
-    await link.call('observe',{...args,event:documentId.replaceAll('-','').toLowerCase(),revision:version})
+    await link.call('observe',{...args,event:documentId.replaceAll('-','').toLowerCase(),revision:version},current)
     if (before !== stamp || tracked.get(tab) !== documentId) return
-    saved.set(tab,documentId)
     await sync()
+    reportVisit(tab,documentId,'saved')
   }
 }
 
@@ -440,20 +552,21 @@ chrome.runtime.onMessage.addListener((msg,sender,reply) => {
   reply(true)
   void arrive(sender).catch(() => {
     if (pending && pending.tab === sender.tab?.id) notifyLanding(pending,'unknown')
+    else if (sender.tab?.id && sender.documentId) reportVisit(sender.tab.id,sender.documentId,'unconfirmed')
   })
 })
 
 chrome.tabs.onUpdated.addListener((tab,change) => {
-  if (change.status !== 'loading') return
-  saved.delete(tab)
+  if (change.status !== 'loading' && !change.url) return
+  visits.delete(tab)
   tracked.delete(tab)
   for (const v of views) if (v.popup && v.tab === tab && v.state.current) retire(v)
-  if (pending?.tab === tab && (pending.doc || change.url && change.url !== pending.url &&
+  if (pending?.tab === tab && (pending.doc && change.status === 'loading' || change.url && change.url !== pending.url &&
       change.url !== 'about:blank')) notifyLanding(pending,'unknown')
 })
 chrome.tabs.onRemoved.addListener(tab => {
   tracked.delete(tab)
-  saved.delete(tab)
+  visits.delete(tab)
   launched.delete(tab)
   if (pending?.tab === tab) notifyLanding(pending,'unknown')
 })
@@ -461,7 +574,7 @@ chrome.tabs.onRemoved.addListener(tab => {
 chrome.permissions.onRemoved.addListener(change => {
   for (const host of sites) {
     if (!change.origins?.includes(origin(host))) continue
-    invalidate()
+    disableSite(host)
     runBackground(async () => {
       await link.revoke(host)
       if (link.paired) await sync()

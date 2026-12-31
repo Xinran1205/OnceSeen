@@ -147,9 +147,10 @@ header { background: #fff; border-bottom: 1px solid var(--line); }
 .consent { margin: 14px 0; color: var(--muted); font-size: 13px; }
 .consent p + p { margin-top: 9px; }
 .site { padding: 15px 0; border-top: 1px solid var(--line); }
-.site[data-held="true"] { flex-wrap: wrap; justify-content: flex-start; }
-.site[data-held="true"] > div { width: 100%; }
-.site[data-held="true"] p { margin-top: 6px; font-size: 13px; }
+.site:is([data-held="true"],[data-capture="failed"]) { flex-wrap: wrap; justify-content: flex-start; }
+.site:is([data-held="true"],[data-capture="failed"]) > div { width: 100%; }
+.site:is([data-held="true"],[data-capture="failed"]) p { margin-top: 6px; font-size: 13px; }
+.site[data-capture="failed"] .fine { color: #923821; }
 .site:last-child { padding-bottom: 0; }
 .site button { font-size: 13px; padding: 6px 10px; min-height: 34px; }
 .site .fine { font-size: 12px; }

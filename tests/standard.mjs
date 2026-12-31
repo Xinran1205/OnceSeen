@@ -11,6 +11,7 @@ import { checkPolicy } from './session.mjs'
 const { chromium } = createRequire(new URL('../extension/package.json', import.meta.url))('playwright')
 const [mode, extension, flag] = process.argv.slice(2)
 const compare = flag === '--compare'
+const manualLock = flag === '--manual-lock'
 const local = process.env.LOCALAPPDATA
 const installed = join(local,'Programs','OnceSeen-RecallLab','extension')
 assert.equal(realpathSync(local),local)
@@ -24,6 +25,7 @@ if (mode === 'fulltext') {
   assert.deepEqual(manifest.permissions.sort(),['alarms','bookmarks','sidePanel','storage','unlimitedStorage','webNavigation'])
   assert.deepEqual(manifest.optional_permissions,['history'])
 } else assert.ok(extension === installed || extension === join(local,'unlocked'))
+if (manualLock) assert.ok(mode === 'resume' && extension === installed)
 assert.ok(['fulltext','probe','seed','resume','reinstall','replacement'].includes(mode) &&
   !process.stdout.isTTY && !process.stdin.isTTY)
 const origin = 'chrome-extension://jegcpgkdemfcjpbmigmlkikagjpmbomk/'
@@ -79,13 +81,48 @@ async function probe({context,page,worker}) {
   await request(worker ? 'extension' : 'blank', await processes(context))
   if (!worker) return
   const state = await worker.evaluate(() => chrome.idle.queryState(60))
+  await request('idle',{state})
   if (state === 'locked') {
     await page.goto(origin + 'popup.html')
     await page.getByText('本机记录已锁定').waitFor()
     await page.getByText('无法确认屏幕已解锁',{exact:false}).waitFor()
     assert.equal(await page.locator('[data-testid="pair"],[data-testid="query"]').count(),0)
   }
-  await request('idle',{state})
+}
+
+// Run only in the original, paused extension after a real successful query.
+// The caller waits for a person to lock/unlock. Check that the old UI is
+// already clear *during* the lock, before any reload or new query can hide it.
+async function checkManualLock(context, app, page) {
+  const screen = () => app.evaluate(() => chrome.idle.queryState(60))
+  const stale = async () => {
+    await app.getByText('无法确认屏幕已解锁',{exact:false}).waitFor()
+    assert.equal(await app.locator('input,[data-testid="card"],[data-testid="open"]').count(),0)
+    assert.doesNotMatch(await app.locator('body').innerText(),/长期记忆|alpha\.test|beta\.test/)
+  }
+  assert.equal(await app.getByTestId('query').inputValue(),'长期记忆')
+  assert.equal(await app.getByTestId('quote').innerText(),quote)
+  await request('lock_ready',{state:await screen()})
+  await stale()
+  await request('lock_hidden',{state:await screen()})
+
+  await app.waitForFunction(async () => ['active','idle'].includes(await chrome.idle.queryState(60)))
+  await stale()
+  await page.bringToFront()
+  await page.evaluate(() => chrome.action.openPopup())
+  const button = await page.waitForFunction(() =>
+    chrome.extension.getViews({type:'popup'})[0]?.document.querySelector('[data-testid="launch"]:enabled'))
+  const [fresh] = await Promise.all([context.waitForEvent('page'),button.evaluate(b => b.click())])
+  await fresh.waitForURL(origin + 'recall.html')
+  assert.equal(await fresh.getByTestId('query').inputValue(),'')
+  assert.equal(await fresh.getByTestId('card').count(),0)
+  assert.equal(await fresh.getByTestId('pause').getAttribute('data-paused'),'true')
+  await fresh.getByTestId('query').fill('长期记忆')
+  await fresh.getByTestId('search').click()
+  assert.equal(await fresh.getByTestId('card').getAttribute('data-url'),url)
+  assert.equal(await fresh.getByTestId('quote').innerText(),quote)
+  await stale()
+  await request('lock_recovered',{state:await screen()})
 }
 
 async function refuseOther({page}) {
@@ -191,7 +228,7 @@ async function exercise({context,site,page,worker,started}) {
   const ui = id => app.getByTestId(id)
   const click = id => ui(id).click()
   const count = (host,n) => app.locator('[data-testid="site-' + host +
-    '"][data-enabled="true"][data-count="' + n + '"]').waitFor()
+    '"][data-enabled="true"][data-capture="ready"][data-count="' + n + '"]').waitFor()
   for (const host of [alpha,beta]) {
     await app.locator('[data-testid="site-' + host + '"][data-enabled="false"][data-held="' + !pairing + '"]').waitFor()
   }
@@ -306,6 +343,7 @@ async function exercise({context,site,page,worker,started}) {
       assert.ok(lo <= at && at <= hi,'访问时间不在实际导航到确认之间')
     }
   }
+  if (manualLock) await checkManualLock(context,app,page)
   if (seed) {
     await ui('pause-open').waitFor()
     const original = app.locator('[data-testid="card"][data-url="' + url + '"]')

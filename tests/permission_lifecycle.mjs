@@ -10,6 +10,106 @@ const pattern = host => 'https://' + host + '/*'
 const inactive = (app, host, held = false) =>
   app.locator(`[data-testid="site-${host}"][data-enabled="false"][data-held="${held}"]`).waitFor()
 
+// Separate local invalidation from Chrome completing an explicit removal.
+export async function forgetBeforeGrant({context,app,ui,click}) {
+  const [worker] = context.serviceWorkers()
+  await worker.evaluate(() => {
+    const permissions = chrome.permissions
+    const remove = permissions.remove.bind(permissions)
+    permissions.remove = async request => {
+      permissions.remove = remove
+      await new Promise(resolve => { globalThis.labRemove = resolve })
+      delete globalThis.labRemove
+      return remove(request)
+    }
+  })
+  await click('revoke-beta.test')
+  await click('confirm')
+  await inactive(app,'beta.test')
+  await app.getByText('正在清理记录并移除站点权限…').waitFor()
+  assert.equal(await ui('card').count(),0)
+  assert.equal(await ui('grant-beta.test').count(),0)
+  await worker.evaluate(async () => {
+    for (let i=0; i<100 && !globalThis.labRemove; i++) await new Promise(r => setTimeout(r,30))
+    if (!globalThis.labRemove || !await chrome.permissions.contains({origins:['https://beta.test/*']}))
+      throw Error('expected a pending browser removal')
+    globalThis.labRemove()
+  })
+  await ui('grant-beta.test').waitFor()
+  assert.equal(await worker.evaluate(() => chrome.permissions.contains({origins:['https://beta.test/*']})),false)
+}
+
+// The real content script has handed over a page. At the bridge's permission
+// check, delay a genuine "yes" until Chrome has actually revoked that host.
+async function holdPageProof(worker) {
+  return worker.evaluate(() => {
+    const permissions = chrome.permissions
+    const contains = permissions.contains.bind(permissions)
+    const {extracted,sent} = globalThis.labCounts
+    let foregroundChecked = false
+    permissions.contains = async request => {
+      const answer = await contains(request)
+      if (!answer || !request.origins.includes('https://alpha.test/*') ||
+          globalThis.labCounts.extracted === extracted) return answer
+      if (!foregroundChecked) {
+        foregroundChecked = true
+        return answer
+      }
+      permissions.contains = contains
+      await new Promise(resolve => { globalThis.labReleaseProof = resolve })
+      delete globalThis.labReleaseProof
+      return answer
+    }
+    return {extracted,sent}
+  })
+}
+
+export async function checkRevokedBody({context,app,popup,source,site,plan,search,empty,ui,click,expectCount,grant}) {
+  const [worker] = context.serviceWorkers()
+  const {A1,B1,C1} = plan.pages
+  for (const verify of [false,true]) {
+    const term = verify ? '松雀六三' : '工作记忆'
+    assert.deepEqual((await search(term)).map(card => card.url),[verify ? A1.url : C1.url])
+    const {extracted,sent} = await holdPageProof(worker)
+    if (verify) {
+      const [target] = await Promise.all([context.waitForEvent('page'),click('open')])
+      await target.waitForURL(A1.url)
+    } else {
+      site.show({...A1,p3:'海桐九二'})
+      await source.bringToFront()
+      await source.goto(A1.url)
+    }
+    await worker.evaluate(async () => {
+      for (let i=0;i<100 && !globalThis.labReleaseProof;i++) await new Promise(r => setTimeout(r,30))
+      if (!globalThis.labReleaseProof) throw Error('missing page permission check')
+    })
+    assert.deepEqual(site.opened.splice(0),[A1.url])
+    assert.ok(await popup.evaluate(() => chrome.permissions.remove({origins:['https://alpha.test/*']})))
+    await popup.waitForFunction(async () => {
+      const {removed,grants} = await chrome.storage.local.get(['removed','grants'])
+      return !!removed?.['alpha.test'] && !grants?.['alpha.test']
+    })
+    await ui('card').waitFor({state:'detached'})
+    await worker.evaluate(() => globalThis.labReleaseProof())
+    await inactive(app,alpha)
+    await popup.waitForFunction(async () => !(await chrome.storage.local.get('removed')).removed?.['alpha.test'])
+    assert.deepEqual(await worker.evaluate(() => globalThis.labCounts),{extracted:extracted+1,sent})
+    assert.equal(await ui('landing').count(),0)
+    assert.deepEqual((await search('长期记忆')).map(card => card.url),[B1.url])
+    await grant(alpha)
+    await expectCount(alpha,0)
+    assert.equal(await empty(term,'all'),'no-match')
+    assert.equal(await empty('海桐九二','all'),'no-match')
+    if (!verify) {
+      site.show({...A1,p3:'松雀六三'})
+      await source.bringToFront()
+      await source.goto(A1.url)
+      await expectCount(alpha,1)
+      assert.deepEqual(site.opened.splice(0),[A1.url])
+    }
+  }
+}
+
 // 只在本次临时配置里操作准确扩展的可见开关。另用只读 API 核对实际获准的全部主机。
 async function siteControls({context, popup, origin}, action) {
   const id = new URL(origin).hostname

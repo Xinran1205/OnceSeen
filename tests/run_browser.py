@@ -23,7 +23,7 @@ from onceseen.install import temporary_registration
 SMOKE = ("Q00", "Q01", "Q02", "Q17", "Q17b")
 RECOVERY = ("W02", "Q12", "Q12b", "Q12c")
 CASES = (*SMOKE, "Q02b", "Q03", "Q04", "Q07", "Q09", "Q10", "Q11", "Q11b", "Q12", "Q12b", "Q12c",
-         "Q13a", "Q13b", "Q13c", "Q14", "Q16", "W01a", "W01b", "W01c", "W01d", "W02", "W03")
+         "Q13a", "Q13b", "Q13c", "Q14", "Q16", "W01a", "W01b", "W01c", "W01d", "W01e", "W01f", "W02", "W03")
 
 
 def wait_for_shutdown(home):
@@ -95,7 +95,7 @@ def exercise_recovery(bundle, home, name):
         raise AssertionError("confirmed cleanup made no change")
 
 
-def run_case(bundle, name, demo, check_demo, evidence=None):
+def run_case(bundle, name, mode, evidence=None):
     home = bundle / "test-data"
     # A unique sandbox per replay. Never erase data from an earlier run.
     home.mkdir()
@@ -107,7 +107,7 @@ def run_case(bundle, name, demo, check_demo, evidence=None):
             # OS signal in the throwaway lab extension. Never change the packaged worker.
             extension = Path(done) / "extension"
             shutil.copytree(bundle / "extension", extension)
-            if demo or check_demo:
+            if mode in ("--demo", "--check-demo"):
                 # The hands-off walkthrough has no ambient browser permissions outside
                 # this throwaway profile. Regression runs keep the original manifest.
                 path = extension / "manifest.json"
@@ -120,11 +120,11 @@ def run_case(bundle, name, demo, check_demo, evidence=None):
                 shim = "globalThis.labLateSearch = true;\n" + shim
             worker.write_text(shim + worker.read_text(encoding="utf-8"), encoding="utf-8")
             args = ["node", "tests/browser.mjs", str(extension), str(home), name]
-            mode = "--demo" if demo else "--check-demo" if check_demo else "--seed"
             args.extend([mode, str(Path(done) / "profile")])
             if evidence:
                 args.append(str(evidence))
-            subprocess.run(args, cwd=ROOT, check=True, timeout=720 if demo else 120)
+            interactive = mode in ("--demo", "--first")
+            subprocess.run(args, cwd=ROOT, check=True, timeout=720 if interactive else 120)
             if name in RECOVERY or name in ("W01a", "W01b", "W01d"):
                 if name in RECOVERY:
                     exercise_recovery(bundle, home, name)
@@ -139,9 +139,13 @@ def run_case(bundle, name, demo, check_demo, evidence=None):
             return
         # The service has exited. Scan the isolated store, including any journal, before cleanup.
         markers = ["蓝杉九四七", "量子传感器"]
+        if name == "W01e":
+            markers.extend(["漏采朱鹮", "无效银杉", "长期记忆"])
+        if name == "W01f":
+            markers.extend(["工作记忆的容量", "松雀六三", "海桐九二"])
         if name == "Q11b":
             markers.extend(["暂停窗红雀", "工作记忆的容量"])
-        if name == "Q00":
+        if name == "Q00" and mode != "--first":  # Interactive users can exit before clearing.
             markers.extend(["图二把长期记忆分为三类。", "给助手一段更长的过去"])
         if name in ("W01a", "W01b", "W01d"):
             markers.append("灰鹭五八")
@@ -165,14 +169,21 @@ def main():
     mode.add_argument("--all", action="store_true", help="Run the full offline browser suite")
     mode.add_argument("--evidence", type=Path, metavar="DIRECTORY",
                       help="Capture five synthetic replays for local review in a fresh external directory")
-    mode.add_argument("--demo", action="store_true", help="Open Q01 for interaction in a temporary offline profile")
-    mode.add_argument("--check-demo", action="store_true", help="Verify the demo up to its handoff, then close")
+    for flag, help_text in (
+        ("--demo", "Open the offline version comparison"),
+        ("--check-demo", "Verify the comparison in headless Chrome"),
+        ("--first", "Try first capture in an empty collection without pre-granted hosts"),
+        ("--check-first", "Verify the first capture walkthrough in headless Chrome"),
+    ):
+        mode.add_argument(flag, action="store_const", dest="walkthrough", const=flag, help=help_text)
     args = p.parse_args()
-    if args.cases and (args.demo or args.check_demo or args.all or args.evidence):
+    if args.cases and (args.walkthrough or args.all or args.evidence):
         p.error("select explicit cases or a mode")
     if any(name not in CASES for name in args.cases):
         p.error("choose from " + ", ".join(CASES))
-    cases = args.cases or (CASES if args.all else ("Q01",) if args.demo or args.check_demo else SMOKE)
+    cases = args.cases or (CASES if args.all else SMOKE)
+    if args.walkthrough:
+        cases = ("Q00",) if args.walkthrough.endswith("-first") else ("Q01",)
     bundle = ROOT / ".local" / "lab" / "OnceSeen"
     if not (bundle / "_internal" / "lab.flag").is_file():
         raise SystemExit("Run tools/build.ps1 -TestBuild first.")
@@ -188,7 +199,7 @@ def main():
     with temporary_registration(bundle / "OnceSeen.exe", ORIGIN):
         for name in cases:
             print("Running", name, flush=True)
-            run_case(bundle, name, args.demo, args.check_demo, args.evidence)
+            run_case(bundle, name, args.walkthrough or "--seed", args.evidence)
 
 
 if __name__ == "__main__":

@@ -13,13 +13,14 @@ export type Card = Excerpt & {
   alternates?: Excerpt[]
 }
 export type Period = 'all' | 'today' | 'week'
+export type Capture = 'preparing' | 'ready' | 'failed'
 export type State = {
   popup: boolean
   connected: boolean
   screenLocked?: boolean
   paired: boolean
   paused: boolean
-  sites: {host: string; enabled: boolean; held?: boolean; since?: number; count?: number}[]
+  sites: {host: string; enabled: boolean; held?: boolean; removing?: boolean; since?: number; count?: number; capture?: Capture}[]
   current?: string
   notice?: string
   error?: string
@@ -41,12 +42,12 @@ export type State = {
     restrictTo?: string
   }
   landing?: 'located' | 'changed' | 'unknown'
-  saved?: boolean
+  visit?: 'checking' | 'saved' | 'skipped' | 'unconfirmed' | 'outside' | 'verification'
 }
 export type Command =
   | {type:'pair'|'launch'|'refresh'|'rebuild'}
   | {type:'search';query:string;period:'auto'|Period;restrictTo?:string}
-  | {type:'grant'|'revoke';host:string}
+  | {type:'grant'|'revoke'|'prepare';host:string}
   | {type:'pause';paused:boolean}
   | {type:'open';key:string}
   | {type:'forget';host?:string;start?:number;end?:number}

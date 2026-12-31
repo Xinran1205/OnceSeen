@@ -6,7 +6,6 @@ export type Reply = Partial<State> & {
 }
 export const id = () => crypto.randomUUID().replaceAll('-', '')
 export const origin = (host:string) => 'https://' + host + '/*'
-export const permitted = (host:string) => chrome.permissions.contains({origins:[origin(host)]})
 export class Disconnected extends Error {}
 export class Refused extends Error {}
 
@@ -27,7 +26,8 @@ export class Native {
   private ready: Promise<void>
   private token = ''
 
-  constructor(private onLost: () => void) {
+  constructor(private onLost: () => void, private checkScreen:(session:number)=>Promise<void>,
+              private onMissing?:(host:string)=>void) {
     this.ready = this.load()
   }
 
@@ -70,6 +70,23 @@ export class Native {
     return this.saving
   }
 
+  // contains() may be the first evidence of a removal. Remember that fact
+  // even if onRemoved arrives later, and never revoke a replacement grant.
+  async permitted(host:string) {
+    const session = this.session
+    const epoch = this.grants[host] ?? this.held[host]
+    let allowed
+    try {
+      allowed = await chrome.permissions.contains({origins:[origin(host)]})
+      if (!allowed && epoch) await this.revoke(host,epoch)
+    } catch (error) {
+      if (session === this.session) this.close()
+      throw error
+    }
+    this.requireSession(session)
+    return allowed
+  }
+
   async authorize(host:string) {
     const session = this.session
     await this.ready
@@ -78,13 +95,12 @@ export class Native {
     if (!sites.includes(host)) throw new Refused()
     // 先确认旧代次已封锁，避免再一次撤销覆盖尚未同步的代次。
     if (this.removed[host]) await this.call('status')
-    const allowed = await permitted(host)
+    const prior = this.grants[host] ?? this.held[host]
+    const allowed = await this.permitted(host)
+    await this.checkScreen(session)
     this.requireSession(session)
-    if (!allowed) {
-      await this.revoke(host)
-      throw new Refused()
-    }
-    if (this.removed[host] || this.confirming.has(host)) throw new Refused()
+    if (!allowed || this.removed[host] || this.confirming.has(host) ||
+        (this.grants[host] ?? this.held[host]) !== prior) throw new Refused()
     if (this.grants[host]) return this.grants[host]
     this.confirming.set(host,this.held[host])
     const epoch = this.held[host] ?? id()
@@ -92,6 +108,7 @@ export class Native {
     delete this.held[host]
     try {
       await this.save()
+      await this.checkScreen(session)
       this.requireSession(session)
       if (this.grants[host] !== epoch) throw new Refused()
       return epoch
@@ -100,15 +117,17 @@ export class Native {
     }
   }
 
-  async revoke(host:string) {
+  async revoke(host:string, observed?:string) {
     await this.ready
     if (!sites.includes(host)) throw new Refused()
     const epoch = this.grants[host] ?? this.held[host]
-    if (epoch) {
+    if (epoch && (!observed || epoch === observed)) {
       this.removed[host] = epoch
       delete this.grants[host]
       delete this.held[host]
-      await this.save()
+      const saved = this.save()
+      if (observed) this.onMissing?.(host)
+      await saved
     }
   }
 
@@ -165,6 +184,7 @@ export class Native {
     const session = this.session
     return this.serialize(async () => {
       await this.ready
+      await this.checkScreen(session)
       this.requireSession(session)
       if (!this.port) {
         const port = this.port = chrome.runtime.connectNative('com.onceseen.recall_lab')
@@ -186,12 +206,16 @@ export class Native {
     })
   }
 
-  call(op:string, args:object = {}) {
+  call(op:string, args:object = {}, valid?:(proof:Readonly<Grants>)=>boolean) {
     const expected = this.port
+    const session = this.session
     return this.serialize(async () => {
       if (!expected || this.port !== expected) throw new Disconnected()
       if (op === 'begin' || op === 'confirm') {
+        await this.checkScreen(session)
+        if (this.port !== expected) throw new Disconnected()
         const reply = await this.exchange({op})
+        await this.checkScreen(session)
         if (this.port !== expected) throw new Disconnected()
         if (op === 'confirm' && reply.paired) {
           // A successful new pairing starts with an empty native collection.
@@ -207,17 +231,24 @@ export class Native {
       }
       if (!this.paired) throw new Refused()
       const proof = {...this.grants}
-      for (const [host,epoch] of Object.entries({...this.held,...proof})) {
-        if (!await permitted(host) && (this.grants[host] ?? this.held[host]) === epoch) {
-          await this.revoke(host)
-        }
-      }
-      await this.saving
+      for (const host of Object.keys({...this.held,...proof})) await this.permitted(host)
+      // A queued call may have waited on the previous request, permissions
+      // and local storage. Check again before taking the final proof snapshot.
+      let saved
+      do {
+        saved = this.saving
+        await saved
+        await this.checkScreen(session)
+      } while (saved !== this.saving)
       if (this.port !== expected) throw new Disconnected()
       // 验权异步期间可能收到撤权，也可能确认了其他站点。只发送本次核过且仍有效的代次。
       for (const host of Object.keys(proof)) {
         if (this.grants[host] !== proof[host]) delete proof[host]
       }
+      // Never use an invalidated body to deliver a revocation. The worker
+      // syncs that separately with a content-free status request.
+      if ((op === 'observe' || op === 'verify') && !valid) throw new Refused()
+      if (valid && !valid(proof)) throw new Refused()
       const removed = {...this.removed}
       const reply = await this.exchange({...args, op, proof, removed})
       if (Object.keys(removed).length) {
