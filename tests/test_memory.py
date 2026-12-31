@@ -73,6 +73,13 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(self.find("只查上周的 Agent 长期记忆文章")["period"], "week")
         self.assertEqual(self.find("只看上周的长期记忆", "all")["cards"][0]["event"], "v4")
 
+    def test_grammatical_particle_is_not_a_third_independent_clue(self):
+        self.base()
+        # 工作记忆的容量 + 短期记忆 shares 期记、记忆、忆的, but neither Agent nor 长期.
+        self.assertEqual([c["url"] for c in self.find()["cards"]], [A, B])
+        self.assertEqual({c["url"] for c in self.find("记忆")["cards"]}, {A, B, C})
+        self.assertEqual([c["url"] for c in self.find("“工作记忆的容量”")["cards"]], [C])
+
     def test_swapping_times_changes_the_winner_even_with_an_earlier_copy(self):
         for first, second, expected in [(ms(24), ms(29), A), (ms(29), ms(24), B)]:
             self.memory.forget()

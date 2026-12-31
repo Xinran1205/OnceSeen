@@ -223,6 +223,13 @@ class Memory:
         result = dict(cards=[], ambiguous=False, period=period, start=start, end=end)
         phrases = [a or b for a, b in _QUOTES.findall(text)]
         words = set(_tokens(" ".join(phrases) if phrases else _WHEN.sub(" ", text)))
+        # In a long descriptive query, 记忆的… contributes 忆的 regardless of
+        # topic. Do not let that boundary supply the deciding clue. Keep
+        # short and explicitly quoted input literal.
+        if not phrases and len(words) > 3:
+            informative = {word for word in words if "的" not in word}
+            if len(informative) >= 3:
+                words = informative
         if not words:
             return result
         if len(words) > 128:
