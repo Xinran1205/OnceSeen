@@ -24,7 +24,7 @@
 
 一个任务只设一个规划者。[Anthropic 的工程设计](https://www.anthropic.com/research/managed-agents)将会话记录、模型与工具循环、实际执行环境分开。[自托管执行说明](https://platform.claude.com/docs/en/managed-agents/choosing-an-environment)明确由 Anthropic 侧决定下一步，用户基础设施上的 worker 执行，工具返回值和会话仍会送达服务商。[事件协议](https://platform.claude.com/docs/en/managed-agents/events-and-streaming#answer-tool-calls-that-pause-the-session)用事件 ID 匹配结果并检查重复和过期响应。OnceSeen 借鉴职责划分和请求关联，不接入该托管服务。
 
-**Runtime 的技术选择。** 云端先用一个模块化 Python 服务。用 [FastAPI 路由](https://fastapi.tiangolo.com/tutorial/bigger-applications/)隔离 HTTP 入口，在同一部署单元内分别测试状态机、模型适配器和平台适配器。与 Python 平台 SDK 共用语言可省去一层跨语言服务，代价是单独维护云端依赖和部署。Windows 本机服务无需启动云端进程就能检索。模型适配器先返回脚本化的成功、越权、错引和迟到响应，替换模型时复用同一组契约测试。
+**Runtime 的技术选择。** 云端先用一个模块化 Python 服务。用 [FastAPI 路由](https://fastapi.tiangolo.com/tutorial/bigger-applications/)隔离 HTTP 入口，分别测试状态机和模型适配器。复用 Python 工具链，代价是单独维护云端依赖和部署。平台适配器只在隔离试验中使用。Windows 本机服务无需启动云端进程就能检索。模型适配器先返回脚本化的成功、越权、错引和迟到响应，替换模型时复用同一组契约测试。
 
 用 Pydantic [严格模式](https://docs.pydantic.dev/latest/concepts/strict_mode/)和[拒绝额外字段](https://docs.pydantic.dev/latest/api/config/)限制输入形状，另行检查当前轮次允许的动作。严格模式对部分 JSON 类型仍允许转换，字段正确也无法证明授权有效。端侧必须有独立校验，不能靠服务端校验替它放行。
 
@@ -33,7 +33,7 @@
 | **显式状态机与短期内存** | Runtime 管任务、待答工具请求、截止和决策预算。原始地址、授权代次、临时键到原件的映射和外发计数由端侧掌握。完成、取消或超时后清掉正文。按[逐轮协议](../architecture.md#主动深搜的逐轮协议)保留无内容的防重放标记至短期许可失效，重启拒绝旧许可并放弃未完成的深搜。 | 首选单进程验证。[多个服务进程通常不共享内存](https://fastapi.tiangolo.com/deployment/concepts/)。若确需跨进程接续，再比较短期共享状态与持久工作流，先验证隔离和清理 |
 | LangGraph | [检查点](https://docs.langchain.com/oss/python/langgraph/persistence)保存线程状态，Store 可跨线程。引入序列化、存储升级、清理与恢复的责任。[中断恢复](https://docs.langchain.com/oss/python/langgraph/interrupts)会重入节点，[重试源码](https://github.com/langchain-ai/langgraph/blob/main/libs/langgraph/langgraph/pregel/_retry.py)也说明节点从头运行 | 需要图分支、长暂停时独立试验。把外部提交移出可重放片段或先对账。验证跨版本恢复、清理所有检查点、旧会话不能恢复权限 |
 | Temporal 等持久工作流 | [确定性重放约束](https://docs.temporal.io/workflow-definition)要求隔离外部调用。需要工作流服务、历史、Worker、部署与数据清理 | 出现多故障域、长时间耐久协调需求再评估。不能让两个执行系统同时决定同一工作是否重做 |
-| AgentFlow Cloud 独立执行子任务 | 给定封闭的合成候选，运行同一只读核对函数，独立检查受理、领取、收据和答案。增加跨进程延迟、密钥、持久副本与对账责任 | 本机可独立核对只读候选后即与 Direct 对照。平台不持有规划循环、不等待用户批准、不反向调用本机。交付未知按[集成契约](../integrations/agentflow.md)核对，禁止改道重跑 |
+| AgentFlow Cloud 隔离试验 | [同机对照](../integrations/delivery.md)用合成候选验证了收据与业务拒收，增加了进程、持久副本和对账成本。未测模型 | 仅在已有后台评测批次遇到交付困难时，按[路线](../roadmap.md#怎样比较执行路径)评估。Worker 不持有会话、不等待用户、不回调设备 |
 
 ## 第一组成本上限
 
