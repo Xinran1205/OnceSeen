@@ -1,6 +1,10 @@
-// Appended only to a fresh lab copy before loading the worker. Never record arguments.
+// Loaded only in a fresh lab copy. No article text, query or identity is logged.
 (() => {
-  chrome.idle.queryState = async () => 'active'
+  chrome.idle.queryState = async () => {
+    const {labOfflineStart} = await chrome.storage.local.get('labOfflineStart')
+    globalThis.labOfflineStart = labOfflineStart
+    return labOfflineStart ? 'locked' : 'active'
+  }
   chrome.idle.onStateChanged.addListener = listener => { globalThis.labIdle = listener }
   const counts = globalThis.labCounts = { extracted: 0, sent: 0 }
   const message = chrome.tabs.sendMessage.bind(chrome.tabs)
@@ -10,11 +14,52 @@
     return reply
   }
   const connect = chrome.runtime.connectNative.bind(chrome.runtime)
+  let oldRemoval, replay = false
+  globalThis.labReplayRemoval = () => {
+    if (!oldRemoval || !globalThis.labDropped) throw Error('missing removal')
+    replay = true
+  }
   chrome.runtime.connectNative = name => {
     const port = connect(name)
     const send = port.postMessage.bind(port)
+    globalThis.labBreak = () => send({op:'_close'})
+    let drop = false
+    if ((globalThis.labOfflineStart && !oldRemoval) || globalThis.labLateSearch) {
+      // W01b breaks the bridge after the receipt. Q10 holds one successful
+      // search reply until another view has started forgetting its source.
+      const add = port.onMessage.addListener.bind(port.onMessage)
+      const remove = port.onMessage.removeListener.bind(port.onMessage)
+      const listeners = new WeakMap()
+      port.onMessage.addListener = fn => {
+        const deliver = reply => {
+          if (globalThis.labWaitForSearch && reply.result?.cards.length === 1) {
+            globalThis.labWaitForSearch = false
+            globalThis.labDeliverSearch = () => {
+              delete globalThis.labDeliverSearch
+              fn(reply)
+            }
+            return
+          }
+          if (!drop || !reply.ok) return fn(reply)
+          globalThis.labDropped = true
+          send({op:'_close'})
+        }
+        listeners.set(fn,deliver)
+        add(deliver)
+      }
+      port.onMessage.removeListener = fn => remove(listeners.get(fn))
+    }
     port.postMessage = data => {
       if (data?.paragraphs) counts.sent++
+      if (globalThis.labBreakOnForget && data.op === 'forget') return globalThis.labBreak()
+      if (globalThis.labOfflineStart && !oldRemoval && data.removed?.['beta.test']) {
+        oldRemoval = data.removed
+        drop = true
+      } else if (replay && data.op === 'rebuild') {
+        replay = false
+        data = {...data,removed:oldRemoval}
+        globalThis.labReplayed = true
+      }
       return send(data)
     }
     return port

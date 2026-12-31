@@ -12,16 +12,40 @@ const question = '上周好像看过一篇 Agent 长期记忆的文章，有张�
 
 // 业务时钟只供测试驱动设置。会话超时仍由产品的单调时钟负责。
 export function scenario(id, { swapped = true } = {}) {
-  assert.ok(['Q00', 'Q01', 'Q02', 'Q17'].includes(id), '未知题号 ' + id)
+  const queries = {
+    Q00: '记忆',
+    Q01: question,
+    Q02: '只查上周的 Agent 长期记忆文章，记得图二分为三类',
+    Q03: '上周好像打开了讲 Agent 长期记忆的文章，提到图二分为三类，哪篇可能是',
+    Q04: '只查上周的这句“图二把长期记忆分为三类”',
+    Q07: question,
+    Q13a: '只看上周的 Agent 长期记忆文章',
+    Q13b: '只看上周的 Agent 长期记忆文章',
+    Q13c: '只看上周的 Agent 长期记忆文章',
+    Q14: '那篇 Agent 文章的分类图是什么颜色',
+    Q17: question
+  }
+  assert.ok(Object.hasOwn(queries, id), '未知题号 ' + id)
   const first = id === 'Q00'
   const swap = id === 'Q17' && swapped
-  const events = first ? [] : [...fixture.visits]
+  const events = first ? [] : fixture.visits.filter(v => id !== 'Q04' || v.id !== 'v1')
   if (id === 'Q02') events.push(fixture.revision)
   const visits = first ? [
     { id: 'old', page: 'A1', at: firstDay('09') },
     { id: 'new', page: 'A1', at: firstDay('11') }
   ] : events.map(({ id, page, at }) => ({ id, page, at: Date.parse(at) }))
   const pages = Object.fromEntries(visits.map(({ page }) => [page, { ...fixture.pages[page] }]))
+  const previousWeek = fixture.previous_week.map(Date.parse)
+  if (id === 'Q03') visits.find(v => v.id === 'v4').at = at('2026-12-25T09:00:00')
+  if (id === 'Q07') pages.B1.extra = Array(10).fill(pages.B1.p2)
+  if (id.startsWith('Q13')) {
+    const [start, end] = previousWeek
+    visits.find(v => v.id === 'v1').at = {Q13a: start, Q13b: end - 1000, Q13c: end}[id]
+  }
+  if (id === 'Q14') {
+    delete pages.A1.p2
+    delete pages.B1.p2
+  }
   if (id === 'Q17') {
     if (swap) {
       const a = visits.find(v => v.id === 'v1')
@@ -36,18 +60,18 @@ export function scenario(id, { swapped = true } = {}) {
   return {
     id, swapped: swap, pages, visits: visits.sort((a, b) => a.at - b.at),
     grantAt: first ? firstDay('10') : at('2026-12-14T09:00:00'),
-    queryAt: Date.parse(fixture.query_at), previousWeek: fixture.previous_week.map(Date.parse),
+    queryAt: Date.parse(fixture.query_at), previousWeek,
     timeZone: 'Asia/Shanghai',
-    query: first ? '记忆' : id === 'Q02' ? '只查上周的 Agent 长期记忆文章，记得图二分为三类' : question,
+    query: queries[id],
     hardQuery: first ? '只看上周的记忆' : '只看上周的 Agent 长期记忆文章，有张分类图'
   }
 }
 
 const escapeText = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
 
-export function renderArticle({ url, title, p1, p2, p3 }) {
+export function renderArticle({ url, title, p1, p2, p3, extra = [] }) {
   const heading = '<h1>' + escapeText(title) + '</h1>'
-  const body = [p1, p2, p3].filter(p => p !== undefined).map(p => '<p>' + escapeText(p) + '</p>').join('')
+  const body = [p1, p2, p3, ...extra].filter(p => p !== undefined).map(p => '<p>' + escapeText(p) + '</p>').join('')
   const content = /^https:\/\/(?:alpha|beta)\.test\/articles\/\d+$/.test(url)
     ? '<article data-onceseen="public">' + heading + body + '</article>'
     : '<main>' + heading + body + '</main>'

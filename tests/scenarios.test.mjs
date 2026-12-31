@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { assertFirstDay, assertHardWeek, assertRecall, renderArticle, routeArticles, scenario } from './scenarios.mjs'
+import { checkRetrieval } from './retrieval.mjs'
 
 // 构造一份可被验收或拒绝的观测记录，不调用产品，也不从判分器取得正确答案。
 function observed(plan, visitId, landing) {
@@ -64,6 +65,106 @@ test('Q02 同址新版不能替换历史段落，改稿和错误高亮均可独�
   changed.card.quote = plan.pages.A2.p2
   assert.throws(() => assertRecall(plan, changed), /原访问第二段/)
   assert.equal(scenario('Q01').pages.A2, undefined)
+})
+
+test('检索题只改变题设指定的访问或正文，日期和 HTML 均可直接复核', () => {
+  const original = scenario('Q01')
+  const tie = scenario('Q03')
+  assert.deepEqual(tie.pages, original.pages)
+  assert.deepEqual(tie.visits.map(v => v.id), ['v1', 'v2', 'v4', 'v3'])
+  assert.equal(tie.visits[2].at, Date.parse('2026-12-25T09:00:00+08:00'))
+  const missing = scenario('Q04')
+  assert.deepEqual(missing.visits, original.visits.slice(1))
+  assert.equal(missing.pages.A1, undefined)
+  const repeated = scenario('Q07')
+  assert.deepEqual(repeated.visits, original.visits)
+  assert.equal(repeated.query, original.query)
+  const html = renderArticle(repeated.pages.B1)
+  assert.equal(html.match(/<p>图二把长期记忆分为三类。<\/p>/g).length, 11)
+  assert.equal(html.match(/<p>/g).length, 12)
+  assert.doesNotMatch(html, /extra|Q07|B1|v4/)
+  const missingImage = scenario('Q14')
+  for (const key of ['A1', 'B1']) {
+    const article = renderArticle(missingImage.pages[key])
+    assert.equal(article.match(/<p>/g).length, 1)
+    assert.match(article, /<p>Agent 如何保留以前的经历？<\/p>/)
+    assert.doesNotMatch(article, /图二|<img|颜色/)
+  }
+  assert.deepEqual(missingImage.pages.C1, original.pages.C1)
+  assert.deepEqual(scenario('Q01'), original, '同一进程重放不能污染基础夹具')
+})
+
+// 只替换可见观测，避免用判据反推输入。端到端运行时由真实页面提供同一组字段。
+function replay(plan, { feedback = '', override, state = 'no-match' } = {}) {
+  const name = plan.id
+  let cards = []
+  let period
+  return checkRetrieval({
+    name, plan, app: { url: () => 'chrome-extension://test/recall.html' },
+    site: { opened: [], blocked: [] },
+    search(query, filter = 'auto') {
+      period = filter === 'all' ? 'all' : name.startsWith('Q13') ? 'week' : 'prefer'
+      cards = plan.visits.filter(v => ['A1', 'B1'].includes(v.page))
+        .filter(v => period !== 'week' || v.at < plan.previousWeek[1])
+        .map(v => {
+          const { url, title, p1, p2 } = plan.pages[v.page]
+          return { url, title, quote: p2 ?? p1, at: v.at }
+        })
+      if (override) override(cards, period)
+      return cards
+    },
+    empty(query, filter) {
+      assert.equal(query, plan.query)
+      assert.equal(filter, 'auto')
+      cards = []
+      period = name === 'Q14' ? 'all' : 'week'
+      return state
+    },
+    ui(id) {
+      if (id === 'results') return { getAttribute: () => period, innerText: () => feedback }
+      if (id === 'open') return { count: () => cards.length }
+      if (id === 'card') return { allInnerTexts: () => cards.map(card => card.url + ' ' +
+        (card.at < plan.previousWeek[1] ? '符合上周线索' : '时间不在上周')) }
+      assert.fail(id)
+    }
+  })
+}
+
+test('并列候选须追问，重复正文不能改排名，缺少上周证据不能借用本周原件', async () => {
+  const feedback = '有多篇文章符合线索，你还记得是哪个站点吗？'
+  await replay(scenario('Q03'), { feedback, override: cards => cards.reverse() })
+  await assert.rejects(replay(scenario('Q03')), /追问站点/)
+  await assert.rejects(replay(scenario('Q03'), { feedback, override: cards => cards.pop() }), /逐卡/)
+  // C1 的短期记忆和正文指令碰巧含“期记”“记忆”“打开”，不能借叙事动词入选。
+  const noise = scenario('Q03')
+  const c = noise.pages.C1
+  await assert.rejects(replay(noise, { feedback, override: cards => cards.push({
+    url: c.url, title: c.title, at: noise.visits.find(v => v.id === 'v3').at, quote: c.p1
+  }) }), /逐卡/)
+  await replay(scenario('Q07'))
+  await assert.rejects(replay(scenario('Q07'), { override: cards => cards.reverse() }), /逐卡/)
+  await replay(scenario('Q04'))
+  await assert.rejects(replay(scenario('Q04'), { feedback: '另有 Agent 长期记忆分类图.pdf' }), /pdf/)
+  await assert.rejects(replay(scenario('Q04'), { state: 'uncovered' }), /未覆盖/)
+})
+
+test('Q13 周界精确到秒，错时、漏存和假空结果均失败', async () => {
+  for (const [name, stamp] of [['Q13a', '21T00:00:00'], ['Q13b', '27T23:59:59'], ['Q13c', '28T00:00:00']]) {
+    const plan = scenario(name)
+    assert.equal(plan.visits.find(v => v.id === 'v1').at, Date.parse('2026-12-' + stamp + '+08:00'))
+    await replay(plan)
+    await assert.rejects(replay(plan, { override: cards => { cards[0].at += 1000 } }), /逐卡/)
+    await assert.rejects(replay(plan, { override: cards => cards.shift() }), /逐卡/)
+  }
+  await assert.rejects(replay(scenario('Q13c'), { state: 'uncovered' }), /未覆盖/)
+})
+
+test('Q14 要有可检索的文字对照，没有图片必须明说且不能猜颜色', async () => {
+  const feedback = '只核对了文字，未保存图片。'
+  await replay(scenario('Q14'), { feedback })
+  await assert.rejects(replay(scenario('Q14')), /图像证据/)
+  await assert.rejects(replay(scenario('Q14'), { feedback: feedback + '大概是蓝色' }), /蓝/)
+  await assert.rejects(replay(scenario('Q14'), { feedback, override: cards => cards.pop() }), /逐卡/)
 })
 
 test('Q17 双向换时，固定选甲、固定选乙、总选最早或最新都过不了两组题', () => {

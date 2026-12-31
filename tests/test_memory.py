@@ -254,6 +254,23 @@ class MemoryTests(unittest.TestCase):
         self.memory.rebuild()
         self.assertEqual([c["url"] for c in self.find()["cards"]], [A])
 
+    def test_explicit_rebuild_corrects_equal_count_wrong_terms(self):
+        self.visit("a", A, ms(24), ["alphauniqueanchor"])
+        self.assertEqual(self.find("alphauniqueanchor")["cards"][0]["url"], A)
+        db = sqlite3.connect(self.path)
+        try:
+            table, = db.execute("SELECT name FROM sqlite_schema WHERE sql LIKE 'CREATE VIRTUAL TABLE%fts5%'").fetchone()
+            with db:
+                db.execute(f"UPDATE {table} SET terms='unrelated'")
+            self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 1)
+        finally:
+            db.close()
+        # Row counts alone cannot establish completeness. Rebuild from source
+        # and verify both directions without requiring corruption to go unnoticed.
+        self.memory.rebuild()
+        self.assertEqual(self.find("alphauniqueanchor")["cards"][0]["url"], A)
+        self.assertEqual(self.find("unrelated")["cards"], [])
+
     def test_silent_index_loss_and_damaged_source_do_not_report_no_matches(self):
         self.visit("a", A, ms(24))
         self.assertEqual(self.find()["cards"][0]["url"], A)

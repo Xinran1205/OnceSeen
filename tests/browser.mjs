@@ -1,5 +1,7 @@
 // Run one case per fresh native test store. The caller owns the temporary host registration.
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -7,15 +9,21 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { assertFirstDay, assertHardWeek, assertRecall, routeArticles, scenario } from './scenarios.mjs'
 
 const { chromium } = createRequire(new URL('../extension/package.json', import.meta.url))('playwright')
-const [extension, data, name, mode] = process.argv.slice(2)
+const [extension, data, name, mode, profile] = process.argv.slice(2)
+const resume = mode === '--resume'
 const demo = mode === '--demo'
 const trial = {run:randomUUID(), name, fixture:2, queries:[], opens:[]}
-assert.ok(extension && data && ['Q00', 'Q01', 'Q02', 'Q17', 'Q17b'].includes(name),
-  'node tests/browser.mjs <extension dir> <test-data dir> <Q00|Q01|Q02|Q17|Q17b>')
+const retrieval = ['Q03','Q04','Q07','Q13a','Q13b','Q13c','Q14'].includes(name)
+const lifecycle = ['Q10','Q11','Q16'].includes(name)
+const permissions = ['W01a','W01b','W01c'].includes(name)
+assert.ok(extension && data && (retrieval || lifecycle || permissions ||
+  ['Q00','Q01','Q02','Q09','Q12','Q17','Q17b','W02','W03'].includes(name)),
+  'node tests/browser.mjs <extension dir> <test-data dir> <case>')
 const dist = resolve(extension)
 assert.ok(existsSync(join(dist, 'manifest.json')), '缺少已构建的扩展')
 assert.ok(existsSync(join(data, '.lab')), '拒绝使用没有 .lab 标记的数据目录')
-const plan = name === 'Q17b' ? scenario('Q17', { swapped: false }) : scenario(name)
+const plan = name === 'Q17b' ? scenario('Q17', { swapped: false }) :
+  scenario(lifecycle || permissions || ['Q09','Q12','W02','W03'].includes(name) ? 'Q01' : name)
 const origin = 'chrome-extension://jegcpgkdemfcjpbmigmlkikagjpmbomk'
 const clock = ms => {
   const next = join(data, 'clock.next')
@@ -33,12 +41,17 @@ async function capture(page, label) {
   if (shots) await page.screenshot({ path: join(shots, name + '-' + label + '.png'), fullPage: true })
 }
 
-// An empty userDataDir gives Playwright a temporary profile. The extension worker must run.
-clock(name === 'Q00' ? plan.visits[0].at : plan.grantAt)
-const context = await chromium.launchPersistentContext('', {
+// Restart tests reuse only the profile owned by this trial's temporary bundle.
+if (profile) {
+  assert.equal(resolve(profile), resolve(dist,'../profile'))
+  assert.equal(existsSync(profile), resume)
+}
+clock(resume ? plan.queryAt : name === 'Q00' ? plan.visits[0].at : plan.grantAt)
+const context = await chromium.launchPersistentContext(profile || '', {
   channel: 'chromium', headless: !demo, offline: true, acceptDownloads: false,
   timezoneId: plan.timeZone, locale: 'zh-CN', viewport: { width: 1360, height: 940 },
-  args: ['--disable-extensions-except=' + dist, '--load-extension=' + dist]
+  args: ['--disable-extensions-except=' + dist, '--load-extension=' + dist,
+    ...(name === 'Q09' ? ['--disable-auto-reload'] : [])]
 })
 context.setDefaultTimeout(12_000)
 const errors = []
@@ -48,6 +61,36 @@ try {
   site = await routeArticles(context)
   let popup = context.pages()[0] ?? await context.newPage()
   const start = performance.now()
+  if (resume && name === 'W01b') {
+    await popup.goto(origin + '/opening.html')
+    const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker')
+    assert.equal(await worker.evaluate(async () => {
+      const {labOfflineStart} = await chrome.storage.local.get('labOfflineStart')
+      return !!labOfflineStart && !globalThis.labBreak
+    }),true)
+    // Restore only Chrome's permission while the native service is still absent.
+    await popup.evaluate(() => {
+      const button = document.createElement('button')
+      button.onclick = async () => {
+        button.dataset.done = String(await chrome.permissions.request({origins:['https://beta.test/*']}))
+      }
+      document.body.append(button)
+    })
+    await popup.locator('button').click()
+    if (!await popup.evaluate(() => chrome.permissions.contains({origins:['https://beta.test/*']}))) {
+      await choosePermission('beta.test','allow')
+    }
+    await popup.locator('button[data-done="true"]').waitFor()
+    await worker.evaluate(() => globalThis.labIdle('active'))
+    await popup.waitForFunction(async () => {
+      const {removed} = await chrome.storage.local.get('removed')
+      return !!removed?.['beta.test']
+    })
+    for (let i=0; i<100 && !await worker.evaluate(() => globalThis.labDropped); i++) {
+      await new Promise(resolve => setTimeout(resolve,50))
+    }
+    assert.equal(await worker.evaluate(() => globalThis.labDropped),true)
+  }
   if (name === 'Q00') {
     await popup.goto(origin + '/opening.html')
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker')
@@ -59,9 +102,11 @@ try {
     popup = pairing
   } else await popup.goto(origin + '/popup.html')
   assert.equal(await popup.evaluate(() => chrome.extension.isAllowedIncognitoAccess()), false)
-  await popup.getByTestId('pair').waitFor()
-  trial.readyMs = Math.round(performance.now() - start)
-  await popup.getByTestId('pair').click()
+  if (!resume) {
+    await popup.getByTestId('pair').waitFor()
+    trial.readyMs = Math.round(performance.now() - start)
+    await popup.getByTestId('pair').click()
+  }
   await popup.getByTestId('launch').waitFor()
   const [app] = await Promise.all([context.waitForEvent('page'), popup.getByTestId('launch').click()])
   await app.waitForURL(origin + '/recall.html')
@@ -71,6 +116,35 @@ try {
   const expectCount = (host, n) => app.locator(
     `[data-testid="site-${host}"][data-enabled="true"][data-count="${n}"]`
   ).waitFor({ state: 'attached' })
+
+  async function grant(host, choice = 'allow') {
+    const permission = () => popup.evaluate(host =>
+      chrome.permissions.contains({origins:['https://' + host + '/*']}), host)
+    const prior = await permission()
+    if (prior) {
+      assert.ok(resume || demo || mode === '--check-demo', '新配置不能预授主机权限')
+      return click('grant-' + host)
+    }
+    await click('grant-' + host)
+    // Chrome may restore an earlier, explicitly granted optional permission without prompting.
+    if (choice === 'allow' && await permission()) return
+    await choosePermission(host,choice)
+    assert.equal(await permission(), choice === 'allow')
+    if (choice === 'deny') {
+      await app.getByText('未允许该站点，不会记录。').waitFor()
+      assert.equal(await ui('site-' + host).getAttribute('data-enabled'),'false')
+    }
+  }
+
+  async function choosePermission(host,choice) {
+    const browser = await context.browser().newBrowserCDPSession()
+    const {processInfo} = await browser.send('SystemInfo.getProcessInfo')
+    await browser.detach()
+    const pid = processInfo.find(p => p.type === 'browser').id
+    await promisify(execFile)(resolve(import.meta.dirname,'../.venv/Scripts/python.exe'),
+      ['-B',join(import.meta.dirname,'permission_prompt.py'),String(pid),host,choice],
+      {windowsHide:true, timeout:20_000})
+  }
 
   async function search(query, period = 'auto') {
     await app.bringToFront()
@@ -111,42 +185,46 @@ try {
 
   const first = name === 'Q00'
   const counts = new Map([['alpha.test', 0]])
-  if (first) await visit(plan.visits[0])
-  else counts.set('beta.test', 0)
-  await app.bringToFront()
-  clock(plan.grantAt)
-  for (const host of counts.keys()) {
-    await click('grant-' + host)
-    await expectCount(host, 0)
-  }
-
-  let beforeCount
-  if (first) {
-    await source.bringToFront()
-    await source.waitForFunction(() => document.hasFocus())
-    assert.equal(await empty(plan.query, 'auto'), 'no-match')
-    beforeCount = await count('alpha.test')
-  }
-  for (const event of plan.visits) {
-    if (event.at < plan.grantAt) continue
-    await visit(event)
-    if (event.page !== 'X1') {
-      const host = new URL(plan.pages[event.page].url).hostname
-      counts.set(host, counts.get(host) + 1)
-      // Keep the article in front until the service confirms the event.
-      await expectCount(host, counts.get(host))
+  if (!resume) await seed()
+  async function seed() {
+    if (first) await visit(plan.visits[0])
+    else counts.set('beta.test', 0)
+    await app.bringToFront()
+    clock(plan.grantAt)
+    if (first) await grant('alpha.test','deny')
+    for (const host of counts.keys()) {
+      await grant(host)
+      await expectCount(host, 0)
     }
-  }
-  clock(plan.queryAt)
-  assert.deepEqual(site.opened.splice(0), plan.visits.map(v => plan.pages[v.page].url))
-  if (first) {
-    assertFirstDay({
-      beforeCount, afterCount: await count('alpha.test'),
-      previousWeek: await empty(plan.hardQuery, 'week'),
-      today: await empty('量子传感器', 'today')
-    })
-  } else {
-    assert.equal(await empty('蓝杉九四七', 'all'), 'no-match', '排除页不能进入结果')
+
+    let beforeCount
+    if (first) {
+      await source.bringToFront()
+      await source.waitForFunction(() => document.hasFocus())
+      assert.equal(await empty(plan.query, 'auto'), 'no-match')
+      beforeCount = await count('alpha.test')
+    }
+    for (const event of plan.visits) {
+      if (event.at < plan.grantAt) continue
+      await visit(event)
+      if (event.page !== 'X1') {
+        const host = new URL(plan.pages[event.page].url).hostname
+        counts.set(host, counts.get(host) + 1)
+        // Keep the article in front until the service confirms the event.
+        await expectCount(host, counts.get(host))
+      }
+    }
+    clock(plan.queryAt)
+    assert.deepEqual(site.opened.splice(0), plan.visits.map(v => plan.pages[v.page].url))
+    if (first) {
+      assertFirstDay({
+        beforeCount, afterCount: await count('alpha.test'),
+        previousWeek: await empty(plan.hardQuery, 'week'),
+        today: await empty('量子传感器', 'today')
+      })
+    } else {
+      assert.equal(await empty('蓝杉九四七', 'all'), 'no-match', '排除页不能进入结果')
+    }
   }
 
   if (name === 'Q01') {
@@ -170,7 +248,76 @@ try {
     await app.waitForEvent('close', {timeout:600_000}).catch(e => {
       if (e.name !== 'TimeoutError' && !app.isClosed()) throw e
     })
+  } else if (name === 'W03') {
+    const {checkSession} = await import('./session.mjs')
+    await checkSession({context,popup,app,origin,site})
+  } else if (retrieval) {
+    const {checkRetrieval} = await import('./retrieval.mjs')
+    await checkRetrieval({name,app,plan,search,empty,site,ui})
+  } else if (lifecycle) {
+    const {checkLifecycle} = await import('./lifecycle.mjs')
+    await checkLifecycle({name,context,app,popup,source,site,plan,search,empty,ui,click,expectCount,clock,grant,visit})
+  } else if (permissions) {
+    const {checkPermissions} = await import('./permission_lifecycle.mjs')
+    await checkPermissions({name,resume,context,app,popup,source,site,plan,search,empty,ui,click,expectCount,
+      clock,grant,origin,dist,checkToolbar})
+    if (name === 'W01b' && !resume) {
+      await popup.evaluate(() => chrome.storage.local.set({labOfflineStart:true}))
+    }
+    if (name === 'W01b' && resume) {
+      assert.equal(await context.serviceWorkers()[0].evaluate(() => globalThis.labReplayed),true)
+    }
+  } else if (name === 'Q09') {
+    const {checkLandingCases} = await import('./landing.mjs')
+    await checkLandingCases({context,app,popup,source,site,plan,search,click,ui,clock,expectCount,origin})
+  } else if (name === 'W02' || name === 'Q12') {
+    await checkRecovery()
   } else await checkLanding()
+  assert.deepEqual(site.blocked, [])
+  assert.deepEqual(errors, [], '页面脚本异常')
+  console.log(JSON.stringify(trial))
+  console.log(name, mode || '', '通过')
+
+  async function checkRecovery() {
+    const a = 'https://alpha.test/articles/17'
+    const b = 'https://beta.test/articles/42'
+    const urls = async () => (await search(plan.query)).map(c => c.url)
+    if (!resume) {
+      assert.deepEqual(await urls(), [a,b])
+      return
+    }
+
+    // Chrome reports both host permissions present. Neither may recover the previous
+    // records without a fresh decision from the paired profile.
+    for (const host of ['alpha.test','beta.test']) {
+      await app.locator(`[data-testid="site-${host}"][data-held="true"]`).waitFor()
+    }
+    assert.ok(await ui('query').isDisabled())
+    assert.equal(await ui('card').count(), 0)
+    await grant('beta.test')
+    await expectCount('beta.test',1)
+    assert.deepEqual(await urls(), [b])
+    await grant('alpha.test')
+    const damaged = name === 'Q12'
+    await expectCount('alpha.test',damaged ? 2 : 1)
+    if (damaged) {
+      await ui('query').fill(plan.query)
+      await click('search')
+      await app.getByRole('alert').getByTestId('rebuild').waitFor()
+      assert.equal(await ui('no-match').count(), 0)
+      assert.equal(await ui('card').count(), 0)
+      await app.getByRole('alert').getByTestId('rebuild').click()
+    } else {
+      assert.deepEqual(await search('长期记忆','week'), [])
+      await click('settings')
+      await click('rebuild')
+    }
+    await app.getByText('索引已重建。').waitFor()
+    if (!damaged) await click('recall')
+    assert.deepEqual(await urls(), damaged ? [a,b] : [b])
+    assert.equal((await search('工作记忆'))[0].url,'https://alpha.test/articles/24')
+    assert.deepEqual(site.opened, [])
+  }
 
   async function checkExclusions() {
     const [worker] = context.serviceWorkers()
@@ -342,9 +489,7 @@ try {
       await app.getByText('会话已结束', {exact:false}).waitFor()
       assert.equal(await ui('card').count(), 0)
     }
-    assert.deepEqual(errors, [], '页面脚本异常')
-    console.log(JSON.stringify(trial))
-    console.log(name, '通过，已验证合成导航、原件、时间与实际落点')
+
   }
 } catch (error) {
   console.error(name, { blockedRequests: site?.blocked.length, pageErrors: errors.length })

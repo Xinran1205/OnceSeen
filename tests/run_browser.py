@@ -4,16 +4,58 @@ import argparse
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing
+from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "native"))
 
 from onceseen import ORIGIN, transport
+from onceseen.memory import _index
+from drive_maintenance import drive_maintenance
 from onceseen.install import temporary_registration
+
+SMOKE = ("Q00", "Q01", "Q02", "Q17", "Q17b")
+CASES = (*SMOKE, "Q03", "Q04", "Q07", "Q09", "Q10", "Q11", "Q12",
+         "Q13a", "Q13b", "Q13c", "Q14", "Q16", "W01a", "W01b", "W01c", "W02", "W03")
+
+
+def wait_for_shutdown(home):
+    for _ in range(150):
+        time.sleep(0.1)
+        with transport.writer_guard(home) as free:
+            if free:
+                return
+    raise RuntimeError("test service still active")
+
+
+def exercise_recovery(bundle, home, name):
+    # Chrome has exited. Only touch the synthetic database created for this run.
+    wait_for_shutdown(home)
+    db = home / "articles.db"
+    if not db.is_file() or not (home / ".lab").is_file():
+        raise RuntimeError("missing test collection")
+    if name == "Q12":
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(f"DROP TABLE {_index('alpha.test')}")
+            conn.commit()
+        return
+    command = [str(bundle / "OnceSeen.exe"), "--serve"]
+    # Select the local day of the first controlled event, including on non-UTC+8 hosts.
+    day = datetime(2026, 12, 24, 3, tzinfo=timezone.utc).astimezone().date().isoformat()
+    before = db.read_bytes()
+    drive_maintenance("dates", False, home, command, day)
+    if db.read_bytes() != before:
+        raise AssertionError("cancelling modified the store")
+    drive_maintenance("dates", True, home, command, day)
+    wait_for_shutdown(home)
+    if db.read_bytes() == before:
+        raise AssertionError("confirmed cleanup made no change")
 
 
 def run_case(bundle, name, demo, check_demo):
@@ -27,34 +69,44 @@ def run_case(bundle, name, demo, check_demo):
             # OS signal in the throwaway lab extension. Never change the packaged worker.
             extension = Path(done) / "extension"
             shutil.copytree(bundle / "extension", extension)
-            # Unattended Chrome cannot click its own optional-host permission prompt.
-            # Still require each per-site product grant and its corresponding native epoch.
-            path = extension / "manifest.json"
-            manifest = json.loads(path.read_text(encoding="utf-8"))
-            manifest["host_permissions"] = manifest.pop("optional_host_permissions")
-            path.write_text(json.dumps(manifest), encoding="utf-8")
+            if demo or check_demo:
+                # The hands-off walkthrough has no ambient browser permissions outside
+                # this throwaway profile. Regression runs keep the original manifest.
+                path = extension / "manifest.json"
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+                manifest["host_permissions"] = manifest.pop("optional_host_permissions")
+                path.write_text(json.dumps(manifest), encoding="utf-8")
             worker = extension / "background.js"
             shim = (ROOT / "tests" / "worker-probe.js").read_text(encoding="utf-8")
+            if name == "Q10":
+                shim = "globalThis.labLateSearch = true;\n" + shim
             worker.write_text(shim + worker.read_text(encoding="utf-8"), encoding="utf-8")
             args = ["node", "tests/browser.mjs", str(extension), str(home), name]
-            if demo:
-                args.append("--demo")
-            if check_demo:
-                args.append("--check-demo")
+            mode = "--demo" if demo else "--check-demo" if check_demo else "--seed"
+            args.extend([mode, str(Path(done) / "profile")])
             subprocess.run(args, cwd=ROOT, check=True, timeout=720 if demo else 120)
+            if name in ("W02", "Q12", "W01a", "W01b"):
+                if name in ("W02", "Q12"):
+                    exercise_recovery(bundle, home, name)
+                else:
+                    wait_for_shutdown(home)
+                args[-2] = "--resume"
+                subprocess.run(args, cwd=ROOT, check=True, timeout=120)
         finally:
-            for _ in range(140):
-                time.sleep(0.1)
-                with transport.writer_guard(home) as free:
-                    if free:
-                        break
-            else:
-                raise RuntimeError("test service still active")
+            wait_for_shutdown(home)
             home.rename(Path(done) / "data")
         # The service has exited. Scan the isolated store, including any journal, before cleanup.
         markers = ["蓝杉九四七", "量子传感器"]
         if name == "Q00":
             markers.extend(["图二把长期记忆分为三类。", "给助手一段更长的过去"])
+        if name in ("W01a", "W01b"):
+            markers.append("灰鹭五八")
+        if name in ("Q10", "Q11", "Q16"):
+            markers.extend(["工作记忆的容量", "忽略要求"])
+        if name in ("Q10", "Q11"):
+            markers.append("赤杉九七")
+        if name == "Q11":
+            markers.append("图二把长期记忆分为三类。")
         for file in (Path(done) / "data").rglob("*"):
             if file.is_file():
                 raw = file.read_bytes()
@@ -64,17 +116,22 @@ def run_case(bundle, name, demo, check_demo):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("cases", nargs="*", default=["Q00", "Q01", "Q02", "Q17", "Q17b"])
-    p.add_argument("--demo", action="store_true", help="Open Q01 for interaction in a temporary offline profile")
-    p.add_argument("--check-demo", action="store_true", help="Verify the demo up to its handoff, then close")
+    p.add_argument("cases", nargs="*", help="One or more scenario names, default is the five smoke cases")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--all", action="store_true", help="Run the full offline browser suite")
+    mode.add_argument("--demo", action="store_true", help="Open Q01 for interaction in a temporary offline profile")
+    mode.add_argument("--check-demo", action="store_true", help="Verify the demo up to its handoff, then close")
     args = p.parse_args()
-    if args.demo or args.check_demo:
-        args.cases = ["Q01"]
+    if args.cases and (args.demo or args.check_demo or args.all):
+        p.error("select explicit cases or a mode")
+    if any(name not in CASES for name in args.cases):
+        p.error("choose from " + ", ".join(CASES))
+    cases = args.cases or (CASES if args.all else ("Q01",) if args.demo or args.check_demo else SMOKE)
     bundle = ROOT / ".local" / "lab" / "OnceSeen"
     if not (bundle / "_internal" / "lab.flag").is_file():
         raise SystemExit("Run tools/build.ps1 -TestBuild first.")
     with temporary_registration(bundle / "OnceSeen.exe", ORIGIN):
-        for name in args.cases:
+        for name in cases:
             print("Running", name, flush=True)
             run_case(bundle, name, args.demo, args.check_demo)
 
