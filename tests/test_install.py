@@ -9,6 +9,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+from drive_maintenance import drive_maintenance
+
 import pythoncom
 from win32com.shell import shell
 
@@ -203,48 +205,12 @@ class MaintenanceTests(unittest.TestCase):
         # interaction, browser, service, registry, or data directory.
         for mode, confirm in (("all", False), ("all", True), ("unpair", True)):
             with patch.object(maintenance.transport, "request", return_value={"ok": True}) as request:
-                self._drive(mode, confirm, Path("unused"), ["test"])
+                drive_maintenance(mode, confirm, Path("unused"), ["test"])
                 if confirm:
                     payload = {"op": "unpair"} if mode == "unpair" else {"op": "forget", "all": True}
                     request.assert_called_once_with(Path("unused"), ["test"], {**payload, "confirmed": True})
                 else:
                     request.assert_not_called()
-
-    def _drive(self, mode, confirm, home, command):
-        root = maintenance.tk.Tk()
-        root.withdraw()
-        errors = []
-
-        def exercise():
-            try:
-                frame, = root.winfo_children()
-                children = frame.winfo_children()
-                options = {w.cget("value"): w for w in children
-                           if isinstance(w, maintenance.ttk.Radiobutton)}
-                options[mode].invoke()
-                if mode == "dates":
-                    for panel in (w for w in children if isinstance(w, maintenance.ttk.Frame)):
-                        for field in panel.winfo_children():
-                            if isinstance(field, maintenance.ttk.Entry):
-                                field.insert(0, "2026-12-29")
-                children[-1].winfo_children()[-1].invoke()
-            except Exception as exc:
-                errors.append(exc)
-            if not confirm or errors:
-                root.destroy()
-
-        root.after(0, exercise)
-        root.after(20000, root.destroy)
-        with (patch.object(maintenance.tk, "Tk", return_value=root),
-              patch.object(maintenance.messagebox, "askokcancel", return_value=confirm) as prompt,
-              patch.object(maintenance.messagebox, "showinfo") as notice,
-              patch.object(maintenance.messagebox, "showerror") as error):
-            maintenance.maintain(home, command)
-            self.assertFalse(errors, errors)
-            prompt.assert_called_once()
-            self.assertEqual(prompt.call_args.kwargs["default"], "cancel")
-            error.assert_not_called()
-            self.assertEqual(notice.call_count, int(confirm))
 
     # Opt in after tools/build.ps1 -TestBuild. This test does not need Chrome.
     if os.getenv("ONCESEEN_PACKED_TESTS") == "1":
@@ -273,7 +239,7 @@ class MaintenanceTests(unittest.TestCase):
             finally:
                 service.close()
             for confirm in (False, True):
-                self._drive("dates", confirm, home, [str(exe), "--serve"])
+                drive_maintenance("dates", confirm, home, [str(exe), "--serve"])
                 if not confirm:
                     self.assertFalse((home / "writer.lock").exists())
                 else:

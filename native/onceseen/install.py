@@ -215,8 +215,11 @@ def _install(source, target, menu):
             for entry in _files(source / name):
                 copy(entry)
         for name, argument in SHORTCUTS.items():
-            _shortcut(target / EXE, argument, menu / name)
-            undo.callback((menu / name).unlink, missing_ok=True)
+            # COM may have written a partial .lnk by the time Save raises.
+            link = menu / name
+            link.touch(exist_ok=False)
+            undo.callback(link.unlink, missing_ok=True)
+            _shortcut(target / EXE, argument, link)
         keys = _register(target / EXE, manifest, ORIGIN)
         undo.callback(manifest.unlink, missing_ok=True)
         undo.callback(_release, keys, manifest)
@@ -262,6 +265,7 @@ $ErrorActionPreference = 'Stop'
 $root = $env:ONCESEEN_REMOVE_ROOT
 $receipt = Join-Path $root 'install.json'
 try {
+    if ($env:ONCESEEN_REMOVE_GATE -eq '1' -and [Console]::ReadLine() -ne 'remove') { exit 2 }
     if ($env:ONCESEEN_REMOVE_PID) {
         Wait-Process -Id ([int]$env:ONCESEEN_REMOVE_PID) -ErrorAction SilentlyContinue
     }
@@ -308,15 +312,17 @@ try {
 """
 
 
-def _finish(target, digest, pid):
+def _finish(target, digest, pid, *, gate=False):
     system = Path(win32api.GetSystemDirectory())
     powershell = system / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     return subprocess.Popen(
         [str(powershell), "-NoProfile", "-NonInteractive", "-Command", _FINISH],
-        cwd=system, creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
+        cwd=system, creationflags=subprocess.CREATE_NO_WINDOW,
+        stdin=subprocess.PIPE if gate else subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         env={**os.environ, "ONCESEEN_REMOVE_ROOT": str(target),
-             "ONCESEEN_REMOVE_HASH": digest, "ONCESEEN_REMOVE_PID": str(pid)},
+             "ONCESEEN_REMOVE_HASH": digest, "ONCESEEN_REMOVE_PID": str(pid),
+             "ONCESEEN_REMOVE_GATE": "1" if gate else "0"},
     )
 
 
@@ -336,12 +342,22 @@ def _uninstall(target, menu):
         _check_path(menu / name)
         if _digest(menu / name) != owner["links"][name]:
             raise ValueError("快捷方式已变动。")
-    _release(owner["keys"], target / MANIFEST)
-    for name in SHORTCUTS:
-        (menu / name).unlink()
-    if not any(menu.iterdir()):
-        menu.rmdir()
-    return _finish(target, digest, os.getpid())
+    # Launch first so a missing or blocked helper cannot strand a working
+    # installation without its registrations or maintenance shortcuts. EOF
+    # without the explicit signal also prevents deletion on cancellation.
+    helper = _finish(target, digest, os.getpid(), gate=True)
+    try:
+        with helper.stdin as signal:
+            _release(owner["keys"], target / MANIFEST)
+            for name in SHORTCUTS:
+                (menu / name).unlink()
+            if not any(menu.iterdir()):
+                menu.rmdir()
+            signal.write(b"remove\n")
+    except BaseException:
+        helper.wait(timeout=10)
+        raise
+    return helper
 
 
 def uninstall_ui():

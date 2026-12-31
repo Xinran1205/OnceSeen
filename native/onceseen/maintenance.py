@@ -76,7 +76,7 @@ def maintain(home: Path, service_cmd: list[str]) -> int:
     radio("按站点清除", "host", 2)
     host_field = ttk.Entry(frame, textvariable=host, width=38)
     host_field.grid(row=3, column=0, sticky="w", padx=20)
-    label("     手动输入准确主机名，不含协议、路径或通配符。", 4)
+    label("     输入准确主机名。只清除副本，保留站点授权。", 4)
     radio("按日期清除所有站点的记录", "dates", 5)
     dates = ttk.Frame(frame)
     dates.grid(row=6, column=0, sticky="w", padx=20)

@@ -65,24 +65,47 @@ class Port:
         return json.loads(self._read(size, deadline).decode("utf-8"))
 
 
+class FrozenHost(unittest.TestCase):
+    """Child-only LOCALAPPDATA override. Never copy a store or install a host."""
+
+    def copy_host(self, bundle, *, lab):
+        self.assertEqual((bundle / "_internal" / "lab.flag").is_file(), lab)
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())) / "合成 宿主"
+        base.mkdir()
+        self.exe = base / "OnceSeen.exe"
+        shutil.copyfile(bundle / self.exe.name, self.exe)
+        shutil.copytree(bundle / "_internal", base / "_internal")
+        self.assertEqual((base / "_internal" / "lab.flag").is_file(), lab)
+        self.local = base / "local"
+        self.local.mkdir()
+        self.command = [str(self.exe), ORIGIN, "--parent-window=0"]
+        self.options = dict(cwd=base, creationflags=subprocess.CREATE_NO_WINDOW,
+                            env={**os.environ, "LOCALAPPDATA": str(self.local)})
+
+    @contextmanager
+    def port(self):
+        with subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, bufsize=0, **self.options) as process:
+            try:
+                yield Port(process)
+                tail, errors = process.communicate(timeout=5)
+                self.assertEqual((process.returncode, tail, errors), (0, b"", b""))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+
 if os.getenv("ONCESEEN_PACKED_TESTS") == "1":
-    class PackagedPortTests(unittest.TestCase):
+    class PackagedPortTests(FrozenHost):
         def setUp(self):
             self.assertTrue((BUNDLE / "_internal" / "lab.flag").is_file(),
                             "Build the isolated lab with tools/build.ps1 -TestBuild")
-            base = Path(self.enterContext(tempfile.TemporaryDirectory())) / "合成 宿主"
-            base.mkdir()
-            exe = base / "OnceSeen.exe"
-            shutil.copyfile(BUNDLE / exe.name, exe)
-            shutil.copytree(BUNDLE / "_internal", base / "_internal")
-            self.assertTrue((base / "_internal" / "lab.flag").is_file())
-            self.home = base / "test-data"
+            self.copy_host(BUNDLE, lab=True)
+            self.home = self.exe.parent / "test-data"
             self.home.mkdir()
             (self.home / ".lab").touch()
             (self.home / "clock.txt").write_text("1798516800000", encoding="ascii")
-            self.command = [str(exe), ORIGIN, "--parent-window=0"]
-            self.options = dict(cwd=base, creationflags=subprocess.CREATE_NO_WINDOW,
-                                env={**os.environ, "LOCALAPPDATA": str(base / "fallback")})
             self.addCleanup(self.wait_for_service_exit)
 
         def wait_for_service_exit(self):
@@ -94,20 +117,7 @@ if os.getenv("ONCESEEN_PACKED_TESTS") == "1":
                 time.sleep(0.1)
             self.assertTrue(free, "packaged service did not release the writer")
             time.sleep(0.25)  # Allow the bootloader to release the copied executable.
-            self.assertFalse((self.home.parent / "fallback" / "OnceSeen-RecallLab").exists())
-
-        @contextmanager
-        def port(self):
-            with subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, bufsize=0, **self.options) as process:
-                try:
-                    yield Port(process)
-                    tail, errors = process.communicate(timeout=5)
-                    self.assertEqual((process.returncode, tail, errors), (0, b"", b""))
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-                        process.wait(timeout=5)
+            self.assertFalse((self.local / "OnceSeen-RecallLab").exists())
 
         def search_key(self, port, view):
             response = port.send("search", view=view, query="记忆", period="all")
