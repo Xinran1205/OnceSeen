@@ -616,6 +616,7 @@ svc.handle('admin:local', dict(op='forget', confirmed=True, host='alpha.test'))
         self.pair()
         self.assertEqual(self.observe(), OK)
         card = self.search(PAGE["title"])["cards"][0]
+        self.assertTrue(card["titleOnly"])
         self.assertEqual(card["quote"], PAGE["title"])
         key = card["key"]
         self.assertEqual(self.browser.send("open", view=FULL, key=key)["url"], PAGE["url"])
@@ -664,6 +665,136 @@ svc.handle('admin:local', dict(op='forget', confirmed=True, host='alpha.test'))
         self.assertEqual(self.browser.send("verify", key=key, **PAGE), DENIED)
         self.assertEqual(self.browser.send("pause", view=FULL, paused=False), OK)
         self.assertEqual(self.search()["cards"], [])
+
+    def test_whole_week_pause_is_not_a_negative_search_even_after_restart(self):
+        monday = NOW - DAY - DAY // 2
+        self.now = monday - 9 * DAY
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        self.now = monday - 7 * DAY
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=True), OK)
+        self.now += DAY
+        self.assertEqual(self.observe(2), DENIED)
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=True), OK)
+        self.restart()
+        self.now = monday
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=False), OK)
+        self.now = NOW
+        self.assertEqual(self.observe(3), OK)
+        self.restart()
+        self.assertEqual(self.browser.send("rebuild", view=FULL), OK)
+        result = self.search(period="week")
+        self.assertEqual(result["cards"], [])
+        self.assertTrue(result["uncovered"])
+        self.assertEqual(result["pausedHosts"], [ALPHA])
+        today = self.search(period="today")
+        self.assertFalse(today.get("pausedHosts"))
+        self.assertEqual(today["cards"][0]["at"], NOW)
+        self.assertEqual(self.search("上周记忆")["cards"][0]["at"], NOW)
+        self.assertFalse(self.search("上周记忆")["uncovered"])
+
+    def test_pause_gap_is_scoped_and_cleared_with_its_grant(self):
+        self.now -= 6 * DAY
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        self.now += DAY
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=True), OK)
+        self.now += DAY
+        self.grant(BETA, "d" * 32)
+        self.now = NOW
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=False), OK)
+        result = self.search(period="week")
+        self.assertFalse(result["uncovered"])
+        self.assertCountEqual(result["pausedHosts"], [ALPHA, BETA])
+        self.assertEqual(result["cards"][0]["url"], PAGE["url"])
+        popup = self.search(period="week", view=POPUP)
+        self.assertEqual(popup["pausedHosts"], [ALPHA])
+        self.assertNotIn(BETA, str(popup))
+        beta = self.browser.send("search", query="记忆", view=FULL, restrictTo=BETA, period="week")
+        self.assertTrue(beta["result"]["uncovered"])
+        self.assertEqual(beta["result"]["pausedHosts"], [BETA])
+        self.assertEqual(self.browser.send("forget", view=FULL, host=ALPHA), OK)
+        self.restart()
+        self.assertFalse(self.search(view=POPUP).get("pausedHosts"))
+        self.assertEqual(self.search()["pausedHosts"], [BETA])
+        self.browser.send("status", removed={BETA: self.browser.proof.pop(BETA)})
+        self.grant(BETA, "e" * 32)
+        self.assertFalse(self.search().get("pausedHosts"))
+
+    def test_pauses_retain_no_article_data_and_follow_range_clear_and_expiry(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        for i in (1, 3):
+            self.now = NOW + i * DAY
+            self.assertEqual(self.browser.send("pause", view=FULL, paused=True), OK)
+            self.now += 1000
+            self.assertEqual(self.browser.send("pause", view=FULL, paused=False), OK)
+        self.assertEqual(self.browser.send("forget", view=FULL, start=NOW, end=NOW + 2 * DAY), OK)
+        self.restart()
+        self.assertEqual(self.search()["pausedHosts"], [ALPHA])
+        persisted = self.svc.db.execute("SELECT data FROM settings").fetchone()[0]
+        self.assertNotIn(str(NOW + DAY), persisted)
+        self.assertNotIn(PAGE["title"], persisted)
+        self.now += 30 * DAY
+        self.assertFalse(self.search().get("pausedHosts"))
+        self.restart()
+        self.assertNotIn(str(NOW + 3 * DAY), self.svc.db.execute("SELECT data FROM settings").fetchone()[0])
+
+    def test_merged_pause_boundaries_cannot_hide_an_actual_visit_on_a_miss(self):
+        self.now -= 10 * DAY
+        self.pair()
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=True), OK)
+        self.now += 5 * DAY
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=False), OK)
+        self.assertEqual(self.observe(), OK)
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=True), OK)
+        self.now = NOW
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=False), OK)
+        self.assertEqual(len(self.search(period="week")["cards"]), 1)
+        miss = self.search("量子传感器", period="week")
+        self.assertFalse(miss["uncovered"])
+        self.assertEqual(miss["pausedHosts"], [ALPHA])
+
+    def test_overflow_is_unknown_only_for_affected_dates_and_does_not_cross_grants(self):
+        self.now -= 6 * DAY
+        self.pair()
+        for _ in range(65):
+            self.assertEqual(self.browser.send("pause", view=FULL, paused=True), OK)
+            self.now += 1000
+            self.assertEqual(self.browser.send("pause", view=FULL, paused=False), OK)
+            self.now += 1000
+        self.now = NOW
+        self.grant(BETA, "d" * 32)
+        self.restart()
+        week = self.search(period="week")
+        self.assertTrue(week["incompleteHistory"])
+        self.assertFalse(week["uncovered"])
+        self.assertEqual(week["pausedHosts"], [ALPHA])
+        self.assertNotIn("unknownBefore", week)
+        self.assertEqual(len(self.svc.state["grants"][ALPHA]["pauses"]), 64)
+        self.assertNotIn("incompleteHistory", self.search(period="today"))
+        beta = self.browser.send("search", query="记忆", view=FULL, restrictTo=BETA, period="week")
+        self.assertNotIn("incompleteHistory", beta["result"])
+        self.assertEqual(self.browser.send("forget", view=FULL, all=True), OK)
+        self.restart()
+        self.assertNotIn("incompleteHistory", self.search())
+        self.assertNotIn("pausedHosts", self.search())
+
+    def test_clear_during_pause_splits_history_without_resuming_collection(self):
+        self.now -= 12 * DAY
+        self.pair()
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=True), OK)
+        self.now = NOW
+        monday = NOW - DAY - DAY // 2
+        self.assertEqual(self.browser.send("forget", view=FULL, start=monday - 7 * DAY, end=monday), OK)
+        self.restart()
+        self.assertEqual(self.observe(), DENIED)
+        self.assertNotIn("pausedHosts", self.search(period="week"))
+        self.assertEqual(self.search(period="today")["pausedHosts"], [ALPHA])
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=False), OK)
+        self.assertEqual(self.observe(2), OK)
+        self.assertNotIn("pausedHosts", self.search(period="week"))
+        self.assertEqual(len(self.search(period="today")["cards"]), 1)
 
     def test_rebuild_after_a_long_idle_period_cannot_revive_expired_material(self):
         self.pair()
@@ -736,6 +867,19 @@ svc.handle('admin:local', dict(op='forget', confirmed=True, host='alpha.test'))
         with patch.object(self.svc.memory, "_generation", side_effect=sqlite3.OperationalError("unavailable")):
             self.assertEqual(self.browser.send("status"), STORAGE)
         self.now = NOW + DAY
+        self.restart()
+        self.assertEqual(self.search()["cards"], [])
+
+    def test_pruning_pauses_cannot_preempt_expiry_on_failed_access_write(self):
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        self.assertEqual(self.browser.send("pause", view=FULL, paused=True), OK)
+        self.now += 30 * DAY
+        self.svc.db.execute("PRAGMA query_only=ON")
+        self.assertEqual(self.browser.send("status"), STORAGE)
+        self.svc.db.execute("PRAGMA query_only=OFF")
+        self.now = NOW + DAY
+        self.assertEqual(self.search()["cards"], [])
         self.restart()
         self.assertEqual(self.search()["cards"], [])
 

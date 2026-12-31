@@ -3,6 +3,7 @@ type Excerpt = {
   key: string
   title: string
   quote: string
+  titleOnly?: true
   at: number
   within: boolean
 }
@@ -15,6 +16,7 @@ export type Period = 'all' | 'today' | 'week'
 export type State = {
   popup: boolean
   connected: boolean
+  screenLocked?: boolean
   paired: boolean
   paused: boolean
   sites: {host: string; enabled: boolean; held?: boolean; since?: number; count?: number}[]
@@ -27,12 +29,14 @@ export type State = {
   pairCode?: string
   result?: {
     cards: Card[]
-    guidance?: 'addWords' | 'shorten'
+    guidance?: 'addWords' | 'shorten' | 'choosePeriod'
     ambiguous: boolean
-    period: Period | 'prefer'
+    period: Period | 'prefer' | 'auto'
     start: number | null
     end: number | null
     uncovered: boolean
+    pausedHosts?: string[]
+    incompleteHistory?: boolean
     query: string
     restrictTo?: string
   }
@@ -60,19 +64,21 @@ export function connect(render: (state: State) => void) {
     // A frozen document can outlive its port. Drop its query, cards and keys
     // from this closure as well as clearing the rendered page.
     state = empty
-    window.removeEventListener('pagehide', lock)
+    window.removeEventListener('pagehide', endSession)
     port.disconnect()
   }
-  function lock() {
+  function lock(screenLocked = false) {
     if (closed) return
     close()
-    render({...empty,error:clearing
+    render({...empty,screenLocked,error:clearing
       ? '会话已结束。清理尚未确认完成，请到维护入口核实。' : '会话已结束。'})
   }
-  window.addEventListener('pagehide', lock, {once:true})
-  port.onDisconnect.addListener(lock)
+  function endSession() { lock() }
+  window.addEventListener('pagehide', endSession, {once:true})
+  port.onDisconnect.addListener(endSession)
   port.onMessage.addListener((next: State) => {
     if (closed) return
+    if (next.screenLocked) return lock(true)
     if (next.paired && !next.busy && (next.error || next.notice)) clearing = false
     render(state = next)
   })

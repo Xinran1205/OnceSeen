@@ -188,12 +188,21 @@ header { background: #fff; border-bottom: 1px solid var(--line); }
 .source { min-width: 0; color: var(--green); font-weight: 600; }
 .meta time { font-variant-numeric: tabular-nums; }
 .versions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 12px; }
-.versions p { width: 100%; }
+.version-head { display: flex; width: 100%; justify-content: space-between; align-items: center; gap: 8px; }
+.versions .version-head .link { padding-inline: 0; }
 .versions button { padding: 5px 9px; min-height: 32px; font-size: 13px; font-variant-numeric: tabular-nums; transition: none; }
 .versions button[aria-pressed="true"] { box-shadow: inset 0 0 0 1px var(--green); }
-.versions button span {
-  font-size: 11px; border: 1px solid currentColor; border-radius: 50%; line-height: 16px; width: 18px;
+.version-date { display: flex; align-items: center; gap: 7px; font-variant-numeric: tabular-nums; }
+.version-date span {
+  font-size: 11px; border: 1px solid currentColor; border-radius: 50%; line-height: 16px; width: 18px; text-align: center;
 }
+.comparing { gap: 8px; }
+.comparing button[aria-pressed] {
+  flex: 1 1 150px; min-width: 0; align-self: stretch; flex-direction: column;
+  align-items: start; text-align: left; justify-content: start; padding: 12px;
+}
+.comparing button[aria-pressed="false"] { box-shadow: inset 0 0 0 1px var(--line); }
+.comparing button > bdi { font-size: 14px; color: var(--text); font-weight: 400; white-space: pre-wrap; }
 .evidence h3 { margin: 12px 0; font-size: 21px; letter-spacing: -.02em; }
 blockquote { padding-left: 14px; border-left: 3px solid #8fc6b6; white-space: pre-wrap; }
 .card-bottom { margin-top: 15px; }

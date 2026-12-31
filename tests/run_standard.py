@@ -7,7 +7,7 @@ Run alone. The installed program and disposable browser profiles live under a fr
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
@@ -55,7 +55,8 @@ def browser(mode, local, extension, summary, compare=False):
         env.pop(key, None)
 
     def verify(command):
-        if browser_paths(command) != (local / "profile", extension):
+        profile = "second" if mode == "replacement" else "profile"
+        if browser_paths(command) != (local / profile, extension):
             raise RuntimeError("not this run's headless Chrome")
 
     # The only request channel is the driver's private child pipe. Never print
@@ -65,6 +66,8 @@ def browser(mode, local, extension, summary, compare=False):
         "probe": ["blank", "extension", "idle"],
         "seed": ["prepare", "decline", "approve", "allow", "allow", "verified"],
         "resume": ["verified"],
+        "reinstall": ["verified"],
+        "replacement": ["prepare", "approve", "allow", "verified"],
     }[mode]
     command = ["node", "tests/standard.mjs", mode, str(extension)]
     if compare:
@@ -133,20 +136,62 @@ def check_comparison_store(home):
         raise AssertionError("unexpected synthetic versions or visit order")
 
 
-def run(local, simulate, run_id, compare=False):
-    target = local / "Programs" / install.PRODUCT
-    menu = local / "Menu" / install.PRODUCT
-    home = local / install.PRODUCT / "data"
+def check_unpaired(home):
+    # Only the two closed, disposable stores of this run. Verify revocation
+    # independently before a new pairing could overwrite the access state.
+    with closing(sqlite3.connect((home / "access.db").as_uri() + "?mode=ro", uri=True)) as db:
+        state = json.loads(db.execute("SELECT data FROM settings WHERE id=1").fetchone()[0])
+        if (state["pair"] is not None or state["grants"] != {} or state["paused"] is not False
+                or state["wipe"] is not None or state["target"] is not None):
+            raise AssertionError("maintenance left prior authority or an unfinished wipe")
+    with closing(sqlite3.connect((home / "articles.db").as_uri() + "?mode=ro", uri=True)) as db:
+        if (db.execute("SELECT generation FROM library WHERE id=1").fetchone()[0] != state["generation"]
+                or db.execute("SELECT 1 FROM events LIMIT 1").fetchone()
+                or db.execute("SELECT 1 FROM versions LIMIT 1").fetchone()
+                or db.execute("SELECT 1 FROM sqlite_schema WHERE name GLOB 'fts_*' LIMIT 1").fetchone()):
+            raise AssertionError("unpair did not clear the original collection")
 
-    def has_marker():
-        return any("灰鹭五八".encode() in p.read_bytes() for p in install._files(home))
 
-    menu.parent.mkdir()
-    summary = {"run": run_id}
+@contextmanager
+def installed_cycle(target, menu, home, summary):
     start = time.perf_counter()
     install._install(REGULAR, target, menu)
     try:
         summary["install_ms"] = round((time.perf_counter() - start) * 1000)
+        yield
+        wait_for_shutdown(home)
+        files = {p: install._digest(p) for p in install._files(home)}
+    finally:
+        # On failure still unregister only this installation's owned keys.
+        try:
+            if home.exists():
+                wait_for_shutdown(home)
+            start = time.perf_counter()
+            finish = install._finish
+            with patch.object(install, "_finish", lambda root, digest, pid, **opts: finish(root, digest, "", **opts)):
+                with install._uninstall(target, menu) as helper:
+                    if helper.wait(timeout=60):
+                        raise RuntimeError("failed to remove trial program")
+        except BaseException:
+            install._release(install.HOST_KEYS, target / install.MANIFEST)
+            raise
+        summary["uninstall_ms"] = round((time.perf_counter() - start) * 1000)
+    if (target.exists() or menu.exists() or any(map(install._Registry.occupied, install.HOST_KEYS))
+            or files != {p: install._digest(p) for p in install._files(home)}):
+        raise AssertionError("uninstall changed user data or left program artifacts")
+
+
+def run(local, simulate, run_id, compare=False, re_pair=False):
+    target = local / "Programs" / install.PRODUCT
+    menu = local / "Menu" / install.PRODUCT
+    home = local / install.PRODUCT / "data"
+
+    def has_marker(word):
+        return any(word.encode() in p.read_bytes() for p in install._files(home))
+
+    menu.parent.mkdir()
+    summary = {"run": run_id}
+    with installed_cycle(target, menu, home, summary):
         installed = target / "extension"
         browser("probe", local, installed, summary)
         if home.exists():
@@ -168,37 +213,35 @@ def run(local, simulate, run_id, compare=False):
         if not (home / "articles.db").is_file():
             raise AssertionError("missing isolated browser records")
         wait_for_shutdown(home)
-        if not has_marker():
+        if not has_marker("灰鹭五八"):
             raise AssertionError("missing positive control in isolated store")
         if compare:
             check_comparison_store(home)
         drive_installed_maintenance(target, menu, local)
         wait_for_shutdown(home)
-        if has_marker():
+        if has_marker("灰鹭五八"):
             raise AssertionError("beta marker remains after maintenance")
         browser("resume", local, extension, summary, compare)
         wait_for_shutdown(home)
-        files = {p: install._digest(p) for p in install._files(home)}
-        if has_marker():
-            raise AssertionError("beta marker remains after removal and rebuild")
-    finally:
-        # On failure still unregister only this installation's owned keys.
-        try:
-            if home.exists():
-                wait_for_shutdown(home)
-            start = time.perf_counter()
-            finish = install._finish
-            with patch.object(install, "_finish", lambda root, digest, pid, **opts: finish(root, digest, "", **opts)):
-                with install._uninstall(target, menu) as helper:
-                    if helper.wait(timeout=60):
-                        raise RuntimeError("failed to remove trial program")
-        except BaseException:
-            install._release(install.HOST_KEYS, target / install.MANIFEST)
-            raise
-        summary["uninstall_ms"] = round((time.perf_counter() - start) * 1000)
-    if (target.exists() or menu.exists() or any(map(install._Registry.occupied, install.HOST_KEYS))
-            or files != {p: install._digest(p) for p in install._files(home)}):
-        raise AssertionError("uninstall changed user data or left program artifacts")
+        if has_marker("灰鹭五八") or not has_marker("图二把长期记忆分为三类。"):
+            raise AssertionError("unexpected collection after removal and rebuild")
+
+    if re_pair:
+        # Uninstall and verify preservation first. Only then reinstall at
+        # the same path and explicitly authorize a destructive handover.
+        handover = summary["re_pair"] = {}
+        with installed_cycle(target, menu, home, handover):
+            browser("reinstall", local, extension, handover, compare)
+            wait_for_shutdown(home)
+            drive_installed_maintenance(target, menu, local, unpair=True)
+            wait_for_shutdown(home)
+            check_unpaired(home)
+            if has_marker("图二把长期记忆分为三类。") or has_marker("灰鹭五八"):
+                raise AssertionError("synthetic text remains after unpair")
+            browser("replacement", local, extension, handover)
+            wait_for_shutdown(home)
+            if not has_marker("紫藤七三") or has_marker("图二把长期记忆分为三类。"):
+                raise AssertionError("expected only fresh marker after re-pairing")
     return summary
 
 
@@ -208,6 +251,8 @@ def main():
                         help="only if Chrome reports locked, substitute idle signals in an isolated extension copy")
     parser.add_argument("--compare-fulltext", action="store_true",
                         help="include the separately built Fulltext Bookmark 2.0.2 in a fresh offline profile")
+    parser.add_argument("--re-pair", action="store_true",
+                        help="reinstall, unpair through maintenance and switch disposable profiles")
     args = parser.parse_args()
     if (REGULAR / ".onceseen-build").read_text("ascii").strip() != "installable":
         raise SystemExit("Build the regular Windows directory package first.")
@@ -229,7 +274,7 @@ def main():
             browser("fulltext", Path(directory), build, comparison)
         print(json.dumps(comparison), flush=True)
     with tempfile.TemporaryDirectory(dir=parent, prefix="standard-") as directory:
-        summary = run(Path(directory), args.simulate_unlocked, run_id, args.compare_fulltext)
+        summary = run(Path(directory), args.simulate_unlocked, run_id, args.compare_fulltext, args.re_pair)
     print(json.dumps(summary), flush=True)
 
 

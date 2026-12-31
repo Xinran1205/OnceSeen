@@ -100,17 +100,18 @@ export async function checkSession({context,popup,app,origin,site}) {
 
   // Freeze with a visible card, then repeat with an actual hit still in transit.
   const [beforeRestart] = context.serviceWorkers()
+  async function holdHit() {
+    await beforeRestart.evaluate(() => { globalThis.labWaitForSearch = true })
+    await app.getByTestId('search').click()
+    await beforeRestart.evaluate(async () => {
+      for (let i=0; i<100 && !globalThis.labDeliverSearch; i++) await new Promise(r => setTimeout(r,30))
+      if (!globalThis.labDeliverSearch) throw Error('缺少待返回的真实命中')
+    })
+    assert.equal(await app.getByTestId('card').count(),0)
+  }
   for (const late of [false,true]) {
     const before = await beforeRestart.evaluate(() => globalThis.labSession)
-    if (late) {
-      await beforeRestart.evaluate(() => { globalThis.labWaitForSearch = true })
-      await app.getByTestId('search').click()
-      await beforeRestart.evaluate(async () => {
-        for (let i=0; i<100 && !globalThis.labDeliverSearch; i++) await new Promise(r => setTimeout(r,30))
-        if (!globalThis.labDeliverSearch) throw Error('缺少待返回的真实命中')
-      })
-      assert.equal(await app.getByTestId('card').count(),0)
-    }
+    if (late) await holdHit()
     await freezePage(app,popup,async () => {
       if (late) await beforeRestart.evaluate(() => globalThis.labDeliverSearch())
       const frozen = await beforeRestart.evaluate(async n => {
@@ -132,6 +133,30 @@ export async function checkSession({context,popup,app,origin,site}) {
     assert.equal(await beforeRestart.evaluate(() => globalThis.labSession.searches),
       before.searches + Number(late) + 1)
     assert.equal(await stale.getByTestId('card').count(),0)
+  }
+
+  // Simulate only Chrome's lock signal. A real hit arrives before the lock
+  // notification, or the old listener fires after a fresh session was opened.
+  for (const notified of [false,true]) {
+    const stale = app
+    const before = await beforeRestart.evaluate(() => globalThis.labSession.searches)
+    await holdHit()
+    await beforeRestart.evaluate(notified => {
+      if (notified) globalThis.labIdle('locked')
+      else {
+        globalThis.labScreen = 'locked'
+        globalThis.labDeliverSearch()
+      }
+    },notified)
+    await stale.getByText('会话已结束',{exact:false}).waitFor()
+    await stale.getByText('无法确认屏幕已解锁',{exact:false}).waitFor()
+    await beforeRestart.evaluate(() => globalThis.labIdle('active'))
+    await resume()
+    if (notified) await beforeRestart.evaluate(() => globalThis.labDeliverSearch())
+    assert.equal(await beforeRestart.evaluate(() => globalThis.labSession.searches),before + 2)
+    assert.equal(await stale.locator('input,[data-testid="card"]').count(),0)
+    assert.doesNotMatch(await stale.locator('body').innerText(),/工作记忆|alpha\.test/)
+    await stale.getByText('会话已结束',{exact:false}).waitFor()
   }
 
   const browser = await context.browser().newBrowserCDPSession()

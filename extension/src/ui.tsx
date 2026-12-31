@@ -118,7 +118,9 @@ function Start({ state, pair }: { state: State | null, pair: () => void }) {
       {!state.connected ? <>
         <h1>本机记录已锁定</h1>
         <Messages state={state} />
-        <p>连接中断时无法查找。请确认本机程序已安装，再从 Chrome 工具栏打开曾见。</p>
+        <p>{state.screenLocked
+          ? "无法确认屏幕已解锁。请先解锁 Windows，再从 Chrome 工具栏重新打开曾见。"
+          : "连接中断时无法查找。请确认本机程序已安装，再从 Chrome 工具栏打开曾见。"}</p>
         <p className="fine">仍可从 Windows 开始菜单中打开曾见的维护工具，清除本机记录。</p>
       </> : !state.popup ? <>
         <h1>等待本机验证</h1>
@@ -210,8 +212,10 @@ const periods: [Period, string][] = [
 
 function Evidence({ card: source, busy, period }: { card: Card, busy?: boolean, period: Answer["period"] }) {
   const [selected, select] = useState(0)
+  const [comparing, compare] = useState(false)
   const [opened, setOpened] = useState<string[]>([])
   const versions = [source, ...(source.alternates ?? [])]
+  const differentTitles = versions.some(v => v.title !== source.title)
   const matchCount = source.matchCount ?? versions.length
   const card = versions[selected]
   const used = opened.includes(card.key)
@@ -220,17 +224,27 @@ function Evidence({ card: source, busy, period }: { card: Card, busy?: boolean, 
       <div className="source"><Globe2 /><bdi>{source.url.replace(/^https?:\/\//, "")}</bdi></div>
       <time dateTime={new Date(card.at).toISOString()}>{timestamp(card.at)} 前台出现</time>
     </div>
-    {versions.length > 1 && <div className="versions" role="group" aria-label="选择当时的版本">
-      <p className="fine">同一网址有 {matchCount} 个版本符合线索
-        {matchCount > versions.length && "，仅列出前三个"}。切换可看当时的引文。</p>
+    {versions.length > 1 && <div className={comparing ? "versions comparing" : "versions"}
+      role="group" aria-label="选择当时的版本">
+      <div className="version-head fine">同一网址有 {matchCount} 个版本符合线索
+        {matchCount > versions.length && "，仅列出前三个"}
+        <button className="link" data-testid="compare" aria-expanded={comparing}
+          onClick={() => compare(!comparing)}>{comparing ? "收起对照" : "对照引文"}</button>
+      </div>
       {versions.map((v, i) => <button key={v.key} className={selected === i ? "soft" : "plain"}
         data-testid="version" aria-pressed={selected === i} disabled={busy} onClick={() => select(i)}>
-        <span>{i+1}</span>{timestamp(v.at)}
+        <span className="version-date"><span>{i+1}</span>{timestamp(v.at)}{comparing && selected === i && <Check />}</span>
+        {comparing && <>
+          {differentTitles && !v.titleOnly && <strong><bdi>{v.title}</bdi></strong>}
+          <bdi data-testid="compare-quote">{v.titleOnly && "标题匹配 · "}{v.quote}</bdi>
+        </>}
       </button>)}
     </div>}
     <div aria-live="polite" aria-atomic="true">
       <h3 data-testid="title"><bdi>{card.title}</bdi></h3>
-      <blockquote data-testid="quote"><bdi>{card.quote}</bdi></blockquote>
+      {card.titleOnly
+        ? <p className="fine" data-testid="title-only">线索匹配标题。可打开原页，无法据此定位到正文段落。</p>
+        : <blockquote data-testid="quote"><bdi>{card.quote}</bdi></blockquote>}
     </div>
     <div className="card-bottom">
       <span className="fine"><History />当时的记录
@@ -259,9 +273,14 @@ function Matches({ answer, state, available, reset }: {
   answer: Answer, state: State, available: Site[], reset: () => void,
 }) {
   const { cards, period, start, end, ambiguous, uncovered } = answer
+  const gaps = answer.pausedHosts
   const week = period === "week" || period === "prefer"
   const noRecords = available.every(site => site.count === 0)
   const late = start == null ? [] : available.filter(site => site.since != null && site.since > start)
+  if (answer.guidance === "choosePeriod") {
+    return <Empty kind="refine" title="请选择一个查找时段"
+      text="线索里同时有今天和上周。请在上方选择「今天」「只看上周」或「不限时间」。要找原文中的时间词，可以给那句话加引号。" />
+  }
   if (answer.guidance && !uncovered) {
     const long = answer.guidance === "shorten"
     return <Empty kind="refine"
@@ -286,9 +305,14 @@ function Matches({ answer, state, available, reset }: {
         disabled={state.busy} onClick={reset}><X />去掉时间</button>}
     </div>
     {week && !uncovered && late.length > 0 && <p className="message warning" data-testid="partial-week">
-      <CircleAlert /><span>{late.map(site => site.host).join("、")} 未覆盖完整的上周。首次授权前的访问没有补录。</span>
+      <CircleAlert /><span>{late.map(site => site.host).join("、")} 未覆盖完整的上周。本次授权前的访问没有补录。</span>
     </p>}
+    {gaps?.length && !uncovered && <p className="message warning" data-testid="pause-gap">
+      <Pause /><span>{gaps.join("、")} {week ? "上周" : period === "today" ? "今天" : "在保留期内"}曾暂停记录。暂停期间打开的文章不会补录。</span>
+    </p>}
+    {answer.incompleteHistory && <p className="message warning"><CircleAlert />部分时段的暂停情况无法核实。</p>}
     {(!uncovered || cards.length > 0) && <p className="result-hint" id="open-note">
+      {/(?:“[^”]+”|"[^"]+")/.test(answer.query) && "同一版本须包含每段引文，引号外的关键词仅辅助排序。"}
       只核对了文字，未保存图片。
       {cards.length > 0 && <>打开原页会访问原网站。
         {state.paused && <span className="pause-note" data-testid="pause-open"><Pause />
@@ -297,8 +321,11 @@ function Matches({ answer, state, available, reset }: {
       </>}
     </p>}
     {!cards.length ? <Empty kind={uncovered ? "uncovered" : "no-match"}
-      title={uncovered ? (week ? "当前可查站点上周还没开始记录" : "这段时间没有可查记录") : "已查找，没有匹配的文章"}
-      text={uncovered ? "可以去掉时间限制，查找已有记录。" :
+      title={uncovered ? (week && !gaps ? "当前可查站点上周还没开始记录" : "这段时间没有可查记录") :
+        gaps ? "现有记录中没有匹配的文章" : "已查找，没有匹配的文章"}
+      text={uncovered ? (gaps ? (late.length ? "本次授权前的访问没有补录，授权后一直暂停记录。" :
+        "这段时间一直暂停记录。") + "可以去掉时间限制，查找其他时段的记录。" :
+        "可以去掉时间限制，查找已有记录。") :
         noRecords && state.paused ? "当前可查范围内还没有记录。恢复记录后，请在前台重新打开受支持的文章。" :
         noRecords ? "当前范围内还没有记录。曾见只记录首次授权后在前台新打开的文章，请重新打开受支持的文章。" :
         "试试标题中的词或文中原句。未记录的页面无法查找。"}

@@ -24,7 +24,8 @@ if (mode === 'fulltext') {
   assert.deepEqual(manifest.permissions.sort(),['alarms','bookmarks','sidePanel','storage','unlimitedStorage','webNavigation'])
   assert.deepEqual(manifest.optional_permissions,['history'])
 } else assert.ok(extension === installed || extension === join(local,'unlocked'))
-assert.ok(['fulltext','probe','seed','resume'].includes(mode) && !process.stdout.isTTY && !process.stdin.isTTY)
+assert.ok(['fulltext','probe','seed','resume','reinstall','replacement'].includes(mode) &&
+  !process.stdout.isTTY && !process.stdin.isTTY)
 const origin = 'chrome-extension://jegcpgkdemfcjpbmigmlkikagjpmbomk/'
 const replies = createInterface({input:process.stdin})[Symbol.asyncIterator]()
 async function request(op, fields = {}) {
@@ -42,7 +43,9 @@ const beforeGrant = 'https://alpha.test/articles/24'
 const options = {channel:'chromium', headless:true, offline:true, acceptDownloads:false, locale:'zh-CN'}
 async function browser(profile, work) {
   const path = join(local,profile)
-  assert.equal(existsSync(path),mode === 'resume')
+  const existing = ['resume','reinstall','replacement'].includes(mode)
+  assert.equal(existsSync(path),existing)
+  if (existing) assert.equal(realpathSync(path),path)
   const started = performance.now()
   const context = await chromium.launchPersistentContext(path,{
     ...options, args:['--host-resolver-rules=MAP * ~NOTFOUND',
@@ -79,6 +82,7 @@ async function probe({context,page,worker}) {
   if (state === 'locked') {
     await page.goto(origin + 'popup.html')
     await page.getByText('本机记录已锁定').waitFor()
+    await page.getByText('无法确认屏幕已解锁',{exact:false}).waitFor()
     assert.equal(await page.locator('[data-testid="pair"],[data-testid="query"]').count(),0)
   }
   await request('idle',{state})
@@ -86,9 +90,20 @@ async function probe({context,page,worker}) {
 
 async function refuseOther({page}) {
   await page.goto(origin + 'popup.html')
+  if (mode === 'replacement') {
+    // The original profile still has browser permissions. Neither those
+    // permissions nor its old pairing may authorize the new collection.
+    for (const host of [alpha,beta]) {
+      assert.ok(await page.evaluate(h => chrome.permissions.contains({origins:['https://' + h + '/*']}),host))
+    }
+  }
   await page.getByTestId('pair').click()
-  await page.getByRole('alert').waitFor()
-  assert.equal(await page.locator('.pair-code,[data-testid="launch"]').count(),0)
+  const alert = page.getByRole('alert')
+  await alert.waitFor()
+  const message = await alert.innerText()
+  assert.ok(message.includes('原来的 Chrome 配置') && message.includes('解除配对并清空'))
+  assert.ok(!/alpha\.test|beta\.test|长期记忆|灰鹭五八|紫藤七三/.test(message))
+  assert.equal(await page.locator('.pair-code,[data-testid="launch"],[data-testid="query"]').count(),0)
   await page.goto(origin + 'recall.html')
   await page.getByText('会话已结束',{exact:false}).waitFor()
   assert.equal(await page.locator('[data-testid="query"],[data-testid="card"]').count(),0)
@@ -148,7 +163,9 @@ async function compareHistory(context, find, phase) {
 
 async function exercise({context,site,page,worker,started}) {
   const seed = mode === 'seed'
-  if (seed) {
+  const replacement = mode === 'replacement'
+  const pairing = seed || replacement
+  if (pairing) {
     await request('prepare')
     await page.goto(origin + 'opening.html')
     await worker.evaluate(() => chrome.action.openPopup())
@@ -157,12 +174,12 @@ async function exercise({context,site,page,worker,started}) {
     const [pair] = await Promise.all([context.waitForEvent('page'),button.evaluate(b => b.click())])
     await pair.waitForURL(origin + 'popup.html')
     page = pair
-    for (const op of ['decline','approve']) {
+    for (const op of seed ? ['decline','approve'] : ['approve']) {
       await page.getByTestId('pair').click()
       const code = await page.locator('.pair-code').innerText()
       await request(op,{code})
       if (op === 'decline') {
-        await page.getByRole('alert').waitFor()
+        await page.getByRole('alert').filter({hasText:'未确认配对'}).waitFor()
         assert.equal(await page.getByTestId('launch').count(),0)
       }
     }
@@ -176,10 +193,11 @@ async function exercise({context,site,page,worker,started}) {
   const count = (host,n) => app.locator('[data-testid="site-' + host +
     '"][data-enabled="true"][data-count="' + n + '"]').waitFor()
   for (const host of [alpha,beta]) {
-    await app.locator('[data-testid="site-' + host + '"][data-held="' + !seed + '"]').waitFor()
+    await app.locator('[data-testid="site-' + host + '"][data-enabled="false"][data-held="' + !pairing + '"]').waitFor()
   }
   assert.ok(await ui('query').isDisabled())
   assert.equal(await ui('card').count(),0)
+  if (pairing) assert.equal(await ui('pause').getAttribute('data-paused'),'false')
   if (seed) {
     site.show(C1)
     const prior = await context.newPage()
@@ -193,10 +211,11 @@ async function exercise({context,site,page,worker,started}) {
   const {pid} = await processes(context)
   for (const host of [alpha,beta]) {
     const permission = () => page.evaluate(h => chrome.permissions.contains({origins:['https://' + h + '/*']}), host)
-    assert.equal(await permission(),!seed)
+    assert.equal(await permission(),!pairing)
+    if (replacement && host === beta) continue
     await click('grant-' + host)
-    if (seed) await request('allow',{host,pid})
-    await count(host,seed || host === beta ? 0 : compare ? 3 : 1)
+    if (pairing) await request('allow',{host,pid})
+    await count(host,pairing || host === beta ? 0 : compare ? 3 : 1)
     assert.ok(await permission())
   }
   const visits = new Map()
@@ -220,7 +239,7 @@ async function exercise({context,site,page,worker,started}) {
     await app.getByText('索引已重建。').waitFor()
     await click('recall')
   }
-  await app.locator('[data-testid="pause"][data-paused="true"]').waitFor()
+  await app.locator('[data-testid="pause"][data-paused="' + !replacement + '"]').waitFor()
   if (seed) await checkPolicy(app,worker,site)
   const queries = []
   async function find(word,expected,host) {
@@ -240,6 +259,23 @@ async function exercise({context,site,page,worker,started}) {
     assert.deepEqual(site.opened,[])
     return {urls,ms:Math.round(performance.now()-start)}
   }
+  if (replacement) {
+    // A real grant and rebuild must not revive the previous owner's alpha article.
+    await find('长期记忆',[])
+    site.show({...A1,p2:'紫藤七三'})
+    const visit = await context.newPage()
+    await visit.goto(url)
+    await count(alpha,1)
+    assert.deepEqual(site.opened.splice(0),[url])
+    await find('紫藤七三',[url])
+    await browser('profile',refuseOther)
+    await find('紫藤七三',[url])
+    assert.equal(await ui('quote').innerText(),'紫藤七三')
+    await find('长期记忆',[])
+    await count(alpha,1)
+    await request('verified',{queries})
+    return
+  }
   const comparison = seed ? {initial:await compareHistory(context,find,'initial')} : undefined
   async function compareAfterVisit(phase,article,n) {
     await app.bringToFront()
@@ -258,7 +294,7 @@ async function exercise({context,site,page,worker,started}) {
   }
   await find(phrase, seed ? ['https://beta.test/articles/42'] : [])
   const originals = seed ? [url,'https://beta.test/articles/42'] : [url]
-  if (seed) await browser('second',refuseOther)
+  if (seed || mode === 'reinstall') await browser('second',refuseOther)
   // Finish the shared round before opening any result can refresh its timestamp.
   if (seed && compare) await compareAfterVisit('shared',C1,2)
   await find('长期记忆',originals)
@@ -302,7 +338,7 @@ try {
   } else if (mode === 'probe') {
     await browser('blank',probe)
     await browser('probe',probe)
-  } else await browser('profile',exercise)
+  } else await browser(mode === 'replacement' ? 'second' : 'profile',exercise)
 } finally {
   await replies.return()
   process.stdin.destroy()

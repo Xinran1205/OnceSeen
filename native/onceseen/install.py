@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import msvcrt
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import winreg
 from contextlib import ExitStack, closing, contextmanager
 
@@ -18,6 +20,7 @@ import pywintypes
 import win32api
 import win32con
 import win32file
+import win32pipe
 import winerror
 from win32com.shell import shell, shellcon
 
@@ -68,16 +71,26 @@ class _Registry:
             winreg.SetValueEx(handle, "", 0, winreg.REG_SZ, str(path))
 
     @staticmethod
-    def release(key, path):
+    def removable(key, path, *, installed=False):
         try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_READ) as handle:
+            rights = winreg.KEY_READ | (win32con.DELETE if installed else 0)
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, rights) as handle:
                 subkeys, values, _ = winreg.QueryInfoKey(handle)
-                if subkeys or values:
-                    if key not in HOST_KEYS:
-                        return  # A shared parent is no longer empty.
+                if key not in HOST_KEYS:
+                    return not (subkeys or values)  # Leave shared parents intact.
+                # A failed registration may own a key it never published.
+                if installed or subkeys or values:
                     if subkeys or values != 1 or winreg.EnumValue(handle, 0) != ("", str(path), winreg.REG_SZ):
                         raise FileExistsError("宿主注册已改变，保留原项。")
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+                return True
+        except FileNotFoundError:
+            return False
+
+    @classmethod
+    def release(cls, key, path):
+        try:
+            if cls.removable(key, path):
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
         except FileNotFoundError:
             pass
 
@@ -274,11 +287,8 @@ _FINISH = r"""
 $ErrorActionPreference = 'Stop'
 $root = $env:ONCESEEN_REMOVE_ROOT
 $receipt = Join-Path $root 'install.json'
+$authorized = $false
 try {
-    if ($env:ONCESEEN_REMOVE_GATE -eq '1' -and [Console]::ReadLine() -ne 'remove') { exit 2 }
-    if ($env:ONCESEEN_REMOVE_PID) {
-        Wait-Process -Id ([int]$env:ONCESEEN_REMOVE_PID) -ErrorAction SilentlyContinue
-    }
     if ((Split-Path -Leaf $root) -ne 'OnceSeen-RecallLab') { throw 'root' }
     function Confirm-InstallPath($item) {
         if ((Get-Item -LiteralPath $item -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -291,9 +301,21 @@ try {
         try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
         finally { $stream.Dispose(); $sha.Dispose() }
     }
-    Confirm-InstallPath $root
-    Confirm-InstallPath $receipt
-    if ((Get-InstallDigest $receipt) -ne $env:ONCESEEN_REMOVE_HASH) { throw 'receipt' }
+    function Confirm-InstallReceipt {
+        Confirm-InstallPath $root
+        Confirm-InstallPath $receipt
+        if ((Get-InstallDigest $receipt) -ne $env:ONCESEEN_REMOVE_HASH) { throw 'receipt' }
+    }
+    if ($env:ONCESEEN_REMOVE_GATE -eq '1') {
+        Confirm-InstallReceipt
+        [Console]::OpenStandardOutput().WriteByte(1)
+        if ([Console]::ReadLine() -ne 'remove') { exit 2 }
+    }
+    $authorized = $true
+    if ($env:ONCESEEN_REMOVE_PID) {
+        Wait-Process -Id ([int]$env:ONCESEEN_REMOVE_PID) -ErrorAction SilentlyContinue
+    }
+    Confirm-InstallReceipt
     $files = (Get-Content -LiteralPath $receipt -Raw -Encoding UTF8 | ConvertFrom-Json).files
     $dirs = @{}
     $paths = foreach ($file in $files.PSObject.Properties) {
@@ -314,7 +336,7 @@ try {
     Remove-Item -LiteralPath $receipt
     [IO.Directory]::Delete($root)
 } catch {
-    if ($env:ONCESEEN_REMOVE_PID) {
+    if ($authorized -and $env:ONCESEEN_REMOVE_PID) {
         (New-Object -ComObject WScript.Shell).Popup('部分程序文件未移除。请关闭浏览器并检查试验程序目录。', 0, 'OnceSeen', 48)
     }
     exit 1
@@ -322,18 +344,50 @@ try {
 """
 
 
+class _HelperUnavailable(OSError):
+    pass
+
+
+def _wait_ready(helper):
+    # A process handle does not prove PowerShell can run the cleanup script.
+    # Wait for its receipt check without blocking on a stalled or closed pipe.
+    with helper.stdout as notice:
+        handle = msvcrt.get_osfhandle(notice.fileno())
+        deadline = time.monotonic() + 10
+        try:
+            while helper.poll() is None and time.monotonic() < deadline:
+                if win32pipe.PeekNamedPipe(handle, 0)[1]:
+                    if notice.read(1) == b"\x01":
+                        return
+                    break
+                time.sleep(0.025)
+        except pywintypes.error:
+            pass
+    raise _HelperUnavailable("卸载工具未就绪。")
+
+
 def _finish(target, digest, pid, *, gate=False):
     system = Path(win32api.GetSystemDirectory())
     powershell = system / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-    return subprocess.Popen(
+    helper = subprocess.Popen(
         [str(powershell), "-NoProfile", "-NonInteractive", "-Command", _FINISH],
         cwd=system, creationflags=subprocess.CREATE_NO_WINDOW,
         stdin=subprocess.PIPE if gate else subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if gate else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         env={**os.environ, "ONCESEEN_REMOVE_ROOT": str(target),
              "ONCESEEN_REMOVE_HASH": digest, "ONCESEEN_REMOVE_PID": str(pid),
              "ONCESEEN_REMOVE_GATE": "1" if gate else "0"},
     )
+    if gate:
+        try:
+            _wait_ready(helper)
+        except BaseException:
+            helper.stdin.close()
+            if helper.poll() is None:
+                helper.kill()
+            helper.wait(timeout=10)
+            raise
+    return helper
 
 
 def _check_not_in_use(target, menu, files, directories):
@@ -389,6 +443,11 @@ def _uninstall(target, menu):
     helper = _finish(target, digest, os.getpid(), gate=True)
     try:
         with helper.stdin as signal:
+            # Rollback and temporary registrations clean up each key independently.
+            # A failed uninstall must first preserve the other, healthy browser.
+            for key in HOST_KEYS:
+                if not _Registry.removable(key, target / MANIFEST, installed=True):
+                    raise FileNotFoundError("宿主注册缺失，保留其他入口。")
             _release(owner["keys"], target / MANIFEST)
             for name in SHORTCUTS:
                 (menu / name).unlink()
@@ -415,6 +474,9 @@ def uninstall_ui():
         os.chdir(win32api.GetSystemDirectory())
         _uninstall(target, menu)
         return 0
+    except _HelperUnavailable:
+        _message("卸载工具未就绪，尚未移除程序、注册或维护入口。请检查 Windows PowerShell 和安装目录后重试。")
+        return 1
     except PermissionError:
         _message("卸载未完成。请关闭试验浏览器和曾见维护窗口，等待 10 秒后重试。"
                  "若仍无法卸载，请检查文件占用和目录权限。")

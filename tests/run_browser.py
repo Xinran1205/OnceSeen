@@ -22,7 +22,7 @@ from onceseen.install import temporary_registration
 
 SMOKE = ("Q00", "Q01", "Q02", "Q17", "Q17b")
 RECOVERY = ("W02", "Q12", "Q12b", "Q12c")
-CASES = (*SMOKE, "Q02b", "Q03", "Q04", "Q07", "Q09", "Q10", "Q11", "Q12", "Q12b", "Q12c",
+CASES = (*SMOKE, "Q02b", "Q03", "Q04", "Q07", "Q09", "Q10", "Q11", "Q11b", "Q12", "Q12b", "Q12c",
          "Q13a", "Q13b", "Q13c", "Q14", "Q16", "W01a", "W01b", "W01c", "W01d", "W02", "W03")
 
 
@@ -139,6 +139,8 @@ def run_case(bundle, name, demo, check_demo, evidence=None):
             return
         # The service has exited. Scan the isolated store, including any journal, before cleanup.
         markers = ["蓝杉九四七", "量子传感器"]
+        if name == "Q11b":
+            markers.extend(["暂停窗红雀", "工作记忆的容量"])
         if name == "Q00":
             markers.extend(["图二把长期记忆分为三类。", "给助手一段更长的过去"])
         if name in ("W01a", "W01b", "W01d"):

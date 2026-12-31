@@ -18,10 +18,6 @@ let status: Pick<State,'paused'|'sites'> = {paused:false,sites:[]}
 let revision = -1
 let stamp = 0
 let locked = true
-let idleEvent = false
-const initialState = chrome.idle.queryState(60).then(state => {
-  if (!idleEvent) locked = state === 'locked'
-})
 const delay = (ms:number) => new Promise(resolve => setTimeout(resolve,ms))
 
 function discardResult(v:View) {
@@ -31,7 +27,7 @@ function discardResult(v:View) {
   v.state.result = undefined
 }
 
-function invalidate() {
+function invalidate(notify = true) {
   stamp++
   pending = undefined
   landing = undefined
@@ -48,21 +44,46 @@ function invalidate() {
     v.state.notice = undefined
     v.state.error = undefined
     v.state.saved = false
-    post(v)
+    if (notify) post(v)
   }
 }
 
 const link = new Native(() => {
   status = {paused:false,sites:[]}
   revision = -1
-  invalidate()
+  launched.clear()
+  invalidate(false)
   for (const v of views) {
+    const end = !v.popup || locked || v.bound
     v.bound = false
-    v.state = {popup:v.popup,connected:false,paired:false,paused:false,sites:[]}
+    v.state = {popup:v.popup,connected:false,paired:false,paused:false,sites:[],screenLocked:locked}
     post(v)
-    if (!v.popup || locked) retire(v)
+    if (end) retire(v)
   }
 })
+
+// onStateChanged is asynchronous. Check again at the point of use, and never
+// accept an earlier answer across a disconnect (including lock then unlock).
+async function checkScreen(session:number) {
+  link.requireSession(session)
+  let state
+  try { state = await chrome.idle.queryState(60) }
+  catch { /* Without an answer, the current session must end. */ }
+  link.requireSession(session)
+  locked = state !== 'active' && state !== 'idle'
+  if (locked) {
+    link.close()
+    throw new Refused()
+  }
+}
+
+// A delayed failure in the previous session must not close a fresh bridge.
+function runBackground(task:()=>Promise<void>) {
+  const session = link.session
+  void task().catch(() => {
+    if (session === link.session) link.close()
+  })
+}
 
 function retire(v:View) {
   if (!views.delete(v)) return
@@ -98,7 +119,9 @@ function notifyLanding(item:Pending, value: State['landing']) {
 }
 
 async function sync() {
+  const session = link.session
   const reply = await link.call('status')
+  await checkScreen(session)
   if (reply.revision === undefined || !reply.sites || !link.paired) throw new Refused()
   if (reply.revision < revision) return
   const changed = reply.revision !== revision ||
@@ -146,14 +169,18 @@ async function bind(v:View) {
 }
 
 async function start(v:View) {
-  await initialState
-  if (locked || !views.has(v)) throw new Refused()
+  const session = link.session
+  await checkScreen(session)
+  if (!views.has(v)) throw new Refused()
   if (v.popup && !v.bound) {
     const [current] = await chrome.tabs.query({active:true,lastFocusedWindow:true})
+    link.requireSession(session)
     v.tab = current?.id
     v.state.current = siteOf(current?.url)
   }
+  if (!views.has(v)) return
   await link.connect()
+  link.requireSession(session)
   if (link.paired) {
     await sync()
     await bind(v)
@@ -179,11 +206,14 @@ async function open(v:View,key:string) {
   const selected = v.state.result?.cards.find(c => c.key === key || c.alternates?.some(a => a.key === key))
   if (!selected || (v.expires ?? 0) <= performance.now()) throw new Refused()
   const before = stamp
+  const session = link.session
   const reply = await link.call('open',{key,view:v.key})
   const target = reply.url
   const host = siteOf(target)
   if (!target || !host || selected.url !== target || !article.test(target)) throw new Refused()
+  link.requireSession(session)
   const tab = await blankTab()
+  await checkScreen(session)
   if (!await permitted(host) || before !== stamp || !link.paired) throw new Refused()
   landing = undefined
   const item = pending = {key,url:target,host,tab,stamp}
@@ -199,13 +229,18 @@ async function act(v:View, cmd:Command) {
   }
   post(v,{busy:true,notice:undefined,error:undefined,expired:false,repair:false})
   const view = v.key
+  const session = link.session
   try {
+    await checkScreen(session)
+    if (!views.has(v)) return
     if (cmd.type === 'refresh' && v.popup) return await start(v)
     if (cmd.type === 'pair' && v.popup && !link.paired) {
       let reply = await link.call('begin')
       while (reply.pairCode && views.has(v)) {
         post(v,{pairCode:reply.pairCode})
         await delay(400)
+        await checkScreen(session)
+        if (!views.has(v)) return
         reply = await link.call('confirm')
       }
       await start(v)
@@ -214,13 +249,18 @@ async function act(v:View, cmd:Command) {
     if (!v.bound || !link.paired) throw new Refused()
     if (cmd.type === 'launch' && v.popup) {
       const tab = await blankTab()
+      // Opening the blank tab normally closes the toolbar. Bind the handoff
+      // to this bridge, not to the continued existence of the popup.
+      await checkScreen(session)
+      if (!link.paired) throw new Refused()
       launched.set(tab,performance.now()+5000)
       await chrome.tabs.update(tab,{url:chrome.runtime.getURL('recall.html')})
       return
     }
     if (v.popup) {
       const [current] = await chrome.tabs.query({active:true,lastFocusedWindow:true})
-      if (!current || current.id !== v.tab || !v.state.current ||
+      link.requireSession(session)
+      if (!views.has(v) || !current || current.id !== v.tab || !v.state.current ||
           siteOf(current.url) !== v.state.current) throw new Refused()
     }
     if (cmd.type === 'search') {
@@ -235,6 +275,7 @@ async function act(v:View, cmd:Command) {
           const [now] = await chrome.tabs.query({active:true,lastFocusedWindow:true})
           if (!now || now.id !== v.tab || siteOf(now.url) !== v.state.current) return retire(v)
         }
+        await checkScreen(session)
         if (before !== stamp || !views.has(v)) return
         v.timer = setTimeout(() => {
           if (v.expires === deadline && v.state.result) post(v)
@@ -247,11 +288,13 @@ async function act(v:View, cmd:Command) {
       if (cmd.type === 'grant') {
         if (v.popup && (cmd.host !== v.state.current || link.held[cmd.host])) throw new Refused()
         const epoch = await link.authorize(cmd.host)
+        link.requireSession(session)
         await link.call('grant',{view,host:cmd.host,epoch})
       } else if (v.popup) throw new Refused()
       else if (cmd.type === 'revoke' && sites.includes(cmd.host)) {
         invalidate()
         await link.revoke(cmd.host)
+        link.requireSession(session)
         await sync()
         await chrome.permissions.remove({origins:[origin(cmd.host)]})
       } else if (cmd.type === 'forget') {
@@ -286,6 +329,9 @@ async function act(v:View, cmd:Command) {
       source ? '无法核实本机保存的原文或地址，已停止查找。重建索引无法修复原记录。请保留原文件。' :
       repair ? '本机索引或存储异常，暂时无法查找。请检查可用空间并重建索引。' :
       storage ? '本机存储异常，请检查可用空间并重新连接。' :
+      cmd.type === 'pair' ? v.state.pairCode
+        ? '未确认配对。若刚才已取消或配对码已过期，可重新发起并核对新码。'
+        : '无法开始配对。请先结束其他配对操作。若曾配对，请回到原来的 Chrome 配置。只有确定放弃全部旧记录时，才从开始菜单的「曾见 · 合成试验维护」选择「解除配对并清空全部记录」，再重新配对。卸载程序会保留配对。' :
       '操作未完成，请检查配对、站点权限和当前结果，再重新尝试。'})
   } finally {
     post(v,{busy:false,pairCode:undefined})
@@ -302,7 +348,7 @@ chrome.runtime.onConnect.addListener(port => {
   if (port.name !== 'ui' || !sender || (!sender.documentId && !toolbar) || sender.id !== chrome.runtime.id ||
       sender.tab?.incognito || (sender.frameId ?? 0) !== 0 || (!popup && (
         sender.url !== chrome.runtime.getURL('recall.html') || !tab ||
-        (launched.get(tab) ?? 0) < performance.now()))) {
+        (launched.get(tab) ?? 0) <= performance.now()))) {
     port.disconnect()
     return
   }
@@ -314,7 +360,7 @@ chrome.runtime.onConnect.addListener(port => {
   port.onDisconnect.addListener(() => retire(v))
   let verified = !toolbar
   port.onMessage.addListener((cmd:Command) => {
-    if (!verified || !views.has(v)) return
+    if (!verified || locked || !views.has(v)) return
     if (cmd.type === 'pair' && popup && !sender.tab && !link.paired) {
       // A real toolbar popup closes when the Windows consent dialog takes focus.
       void chrome.tabs.create({url:chrome.runtime.getURL('popup.html')})
@@ -355,10 +401,14 @@ async function arrive(sender:chrome.runtime.MessageSender) {
   if (item && (item.url !== url || item.doc)) return notifyLanding(item,'unknown')
   if (item) item.doc = documentId
   const before = stamp
+  const session = link.session
   const version = revision
   if (status.paused && !item || !status.sites.some(s => s.host === host && s.enabled)) return
-  const valid = async () => await foreground(tab,url,host) && before === stamp &&
-    link.paired && (!item || pending === item)
+  const valid = async () => {
+    await checkScreen(session)
+    return await foreground(tab,url,host) && before === stamp &&
+      link.paired && (!item || pending === item)
+  }
   if (!await valid()) return
   tracked.set(tab,documentId)
   const target = {documentId}
@@ -412,31 +462,32 @@ chrome.permissions.onRemoved.addListener(change => {
   for (const host of sites) {
     if (!change.origins?.includes(origin(host))) continue
     invalidate()
-    void link.revoke(host).then(async () => {
+    runBackground(async () => {
+      await link.revoke(host)
       if (link.paired) await sync()
       await scripts()
-    }).catch(() => link.close())
+    })
   }
 })
 chrome.idle.onStateChanged.addListener(state => {
-  idleEvent = true
-  locked = state === 'locked'
+  locked = state !== 'active' && state !== 'idle'
   if (locked) link.close()
-  else if (!link.port) void boot().catch(() => link.close())
+  else if (!link.port) runBackground(boot)
 })
 
 async function boot() {
-  await initialState
-  if (locked) return
+  const session = link.session
   const {grants,removed} = await chrome.storage.local.get(['grants','removed'])
   if (!Object.keys(grants || {}).length && !Object.keys(removed || {}).length) return
+  await checkScreen(session)
   await link.connect()
+  link.requireSession(session)
   if (link.paired) {
     await sync()
     await scripts()
   }
 }
-void boot().catch(() => link.close())
+runBackground(boot)
 setInterval(() => {
-  if (link.paired && (views.size || pending)) void sync().catch(() => link.close())
+  if (link.paired && (views.size || pending)) runBackground(sync)
 }, 5000)

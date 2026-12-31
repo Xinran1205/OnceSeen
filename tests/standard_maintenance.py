@@ -23,8 +23,10 @@ from win32com.shell import shell
 from onceseen import install
 
 
-def _operate(desktop, pid, home):
+def _operate(desktop, pid, home, unpair):
     desktop.SetThreadDesktop()
+    expected = ("解除本机配对、撤销所有站点许可并清空全部本机记录" if unpair
+                else "清除主机 beta.test 的本机记录")
 
     def window(kind, title):
         deadline = time.monotonic() + 15
@@ -62,7 +64,7 @@ def _operate(desktop, pid, home):
         gui.EnumChildWindows(dialog, read_label, None)
         button = gui.GetDlgItem(dialog, choice)
         if (gui.GetWindow(dialog, con.GW_OWNER) != root
-                or "清除主机 beta.test 的本机记录？\n\n此操作不可撤销。" not in labels
+                or expected + "？\n\n此操作不可撤销。" not in labels
                 or send(dialog, con.DM_GETDEFID) != (con.DC_HASDEFID << 16 | con.IDCANCEL)
                 or gui.GetClassName(button) != "Button" or not gui.IsWindowEnabled(button)):
             raise RuntimeError("unexpected maintenance request")
@@ -85,12 +87,17 @@ def _operate(desktop, pid, home):
         raise RuntimeError("unexpected maintenance form")
     # Wait for Tk's initial map/focus events before sending the first Tab.
     time.sleep(0.5)
-    for _ in range(2):  # Site selector, then host field.
-        key(con.VK_TAB)
-    for char in "beta.test":
-        gui.PostMessage(client, con.WM_CHAR, ord(char), 1)
-    time.sleep(0.1)
-    for _ in range(5):  # Skip disabled date fields and reach the review button.
+    if unpair:
+        for _ in range(5):  # Site, host field, dates, clear all, unpair.
+            key(con.VK_TAB)
+        key(con.VK_SPACE)
+    else:
+        for _ in range(2):  # Site selector, then host field.
+            key(con.VK_TAB)
+        for char in "beta.test":
+            gui.PostMessage(client, con.WM_CHAR, ord(char), 1)
+        time.sleep(0.1)
+    for _ in range(2 if unpair else 5):  # Skip disabled date fields and reach the review button.
         key(con.VK_TAB)
     key(con.VK_SPACE)
     confirm(con.IDCANCEL)
@@ -101,7 +108,7 @@ def _operate(desktop, pid, home):
     send(window("#32770", "已处理"), con.WM_CLOSE)
 
 
-def drive_installed_maintenance(target: Path, menu: Path, local: Path):
+def drive_installed_maintenance(target: Path, menu: Path, local: Path, *, unpair=False):
     """Resolve the temporary menu link, never asking the shell to launch it globally."""
     home = local / install.PRODUCT / "data"
     if (local.parent != Path(__file__).resolve().parents[1] / ".local"
@@ -129,7 +136,7 @@ def drive_installed_maintenance(target: Path, menu: Path, local: Path):
             {**os.environ, "LOCALAPPDATA": str(local)}, str(target), info)
         with closing(process), closing(thread), ThreadPoolExecutor(1) as worker:
             try:
-                worker.submit(_operate, desktop, pid, home).result()
+                worker.submit(_operate, desktop, pid, home, unpair).result()
                 if (win32event.WaitForSingleObject(process, 5000) != win32event.WAIT_OBJECT_0
                         or win32process.GetExitCodeProcess(process) != 0):
                     raise RuntimeError("maintenance did not exit cleanly")

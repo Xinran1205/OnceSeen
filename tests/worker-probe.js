@@ -1,11 +1,19 @@
 // Loaded only in a fresh lab copy. No article text, query or identity is logged.
 (() => {
-  chrome.idle.queryState = async () => {
-    const {labOfflineStart} = await chrome.storage.local.get('labOfflineStart')
+  const initial = chrome.storage.local.get('labOfflineStart').then(({labOfflineStart}) => {
     globalThis.labOfflineStart = labOfflineStart
     return labOfflineStart ? 'locked' : 'active'
+  })
+  chrome.idle.queryState = async () => {
+    const first = await initial
+    return globalThis.labScreen ?? first
   }
-  chrome.idle.onStateChanged.addListener = listener => { globalThis.labIdle = listener }
+  chrome.idle.onStateChanged.addListener = listener => {
+    globalThis.labIdle = state => {
+      globalThis.labScreen = state
+      listener(state)
+    }
+  }
   const counts = globalThis.labCounts = { extracted: 0, sent: 0 }
   const session = globalThis.labSession = { searches: 0, releases: 0 }
   const message = chrome.tabs.sendMessage.bind(chrome.tabs)

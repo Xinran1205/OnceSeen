@@ -1,5 +1,57 @@
 import assert from 'node:assert/strict'
 
+export async function checkPauseCoverage({context,app,source,site,plan,search,empty,ui,click,expectCount,clock,capture}) {
+  const [worker] = context.serviceWorkers()
+  const sent = () => worker.evaluate(() => globalThis.labCounts.sent)
+  const {A1,B1,C1} = plan.pages
+  const [start,end] = plan.previousWeek
+  async function pause(at, value) {
+    await app.bringToFront()
+    await clock(at)
+    await click('pause')
+    await app.locator(`[data-testid="pause"][data-paused="${value}"]`).waitFor()
+  }
+  async function navigate(page,at) {
+    await clock(at)
+    site.show(page)
+    await source.bringToFront()
+    await source.goto(page.url)
+    await source.waitForFunction(() => document.visibilityState === 'visible' && document.hasFocus())
+    assert.deepEqual(site.opened.splice(0),[page.url])
+  }
+  await navigate(A1,start-1000)
+  await expectCount('alpha.test',1)
+  assert.equal(await sent(),1)
+  await pause(start,true)
+  await navigate({...C1,p3:'暂停窗红雀'},start+1000)
+  await pause(end,false)
+  assert.equal(await sent(),1,'暂停期间不得把正文发到服务')
+  await navigate(B1,plan.queryAt-60_000)
+  await expectCount('beta.test',1)
+  await pause(plan.queryAt-30_000,true)
+  await pause(plan.queryAt,false)
+  await expectCount('alpha.test',1)
+  assert.equal(await sent(),2)
+  assert.equal(await empty('长期记忆','week'),'uncovered')
+  assert.match(await ui('uncovered').innerText(),/暂停记录/)
+  assert.equal(await ui('no-match').count(),0)
+  await capture(app,'week')
+  await click('remove-period')
+  await app.locator('[data-testid="results"][data-period="all"]').waitFor()
+  assert.deepEqual(await ui('card').evaluateAll(nodes => nodes.map(n=>n.dataset.url)),[B1.url,A1.url])
+  assert.deepEqual((await search('上周长期记忆')).map(c=>c.url),[B1.url,A1.url])
+  assert.match(await ui('pause-gap').innerText(),/上周/)
+  assert.deepEqual((await search('长期记忆','today')).map(c=>c.url),[B1.url])
+  assert.match(await ui('pause-gap').innerText(),/今天/)
+  await ui('site-filter').selectOption('beta.test')
+  await app.locator('[data-testid="results"][data-period="today"]').waitFor()
+  assert.doesNotMatch(await ui('pause-gap').innerText(),/alpha\.test/)
+  await capture(app,'partial')
+  assert.equal(await empty('暂停窗红雀','all'),'no-match')
+  await expectCount('alpha.test',1)
+  assert.deepEqual(site.opened,[])
+}
+
 const alpha = 'alpha.test'
 const beta = 'beta.test'
 const a = 'https://alpha.test/articles/17'

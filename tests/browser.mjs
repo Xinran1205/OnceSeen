@@ -14,7 +14,7 @@ const resume = mode === '--resume'
 const demo = mode === '--demo'
 const trial = {run:randomUUID(), name, fixture:2, queries:[], opens:[]}
 const retrieval = ['Q03','Q04','Q07','Q13a','Q13b','Q13c','Q14'].includes(name)
-const lifecycle = ['Q10','Q11','Q16'].includes(name)
+const lifecycle = ['Q10','Q11','Q11b','Q16'].includes(name)
 const recovery = ['Q12','Q12b','Q12c','W02'].includes(name)
 const permissions = ['W01a','W01b','W01c','W01d'].includes(name)
 assert.ok(extension && data && (retrieval || lifecycle || permissions || recovery ||
@@ -117,6 +117,14 @@ try {
   await app.waitForURL(origin + '/recall.html')
   const ui = id => app.getByTestId(id)
   const click = id => ui(id).click()
+  if (!resume) {
+    // The URL can commit before the page has obtained its native session.
+    // Verify the initial choice before another tab takes the foreground.
+    await ui('grant-alpha.test').waitFor()
+    for (const host of ['alpha.test','beta.test']) {
+      assert.equal(await ui('site-' + host).getAttribute('data-enabled'),'false')
+    }
+  }
   const count = async host => Number(await ui('site-' + host).getAttribute('data-count'))
   const expectCount = (host, n) => app.locator(
     `[data-testid="site-${host}"][data-enabled="true"][data-count="${n}"]`
@@ -164,7 +172,8 @@ try {
     for (const item of await ui('card').all()) {
       cards.push({
         url: await item.getAttribute('data-url'), at: Number(await item.getAttribute('data-at')),
-        title: await item.getByTestId('title').innerText(), quote: await item.getByTestId('quote').innerText()
+        title: await item.getByTestId('title').innerText(),
+        quote: await item.getByTestId('title-only').count() ? null : await item.getByTestId('quote').innerText()
       })
     }
     assert.ok(cards.length <= 3 && new Set(cards.map(card => card.url)).size === cards.length)
@@ -218,6 +227,7 @@ try {
       assert.equal(await empty(plan.query, 'auto'), 'no-match')
       beforeCount = await count('alpha.test')
     }
+    if (name === 'Q11b') return
     for (const event of plan.visits) {
       if (event.at < plan.grantAt) continue
       await visit(event)
@@ -274,11 +284,14 @@ try {
     await app.locator('[data-testid="pause"][data-paused="true"]').waitFor()
     assert.equal((await search(plan.query))[0].url, 'https://alpha.test/articles/17')
     assert.equal(await ui('version').count(), 2)
-    console.log('合成记录已暂停。可选 beta.test 切换两版，打开原页核对。关闭完整搜索页结束演示，最长 10 分钟。')
+    console.log('合成记录已暂停。选择 beta.test，点「对照引文」，分别打开两版核对。关闭完整搜索页结束演示，最长 10 分钟。')
     if (!demo) {
       await ui('site-filter').selectOption('beta.test')
       await app.locator('[data-testid="results"][data-period="prefer"]').waitFor()
       assert.equal(await ui('card').count(),1)
+      await click('compare')
+      assert.deepEqual((await ui('compare-quote').allTextContents()).sort(),[p2,revised].sort())
+      await capture(app,'compare')
       for (const [hour,quote,status] of [[9,p2,'changed'],[12,revised,'located']]) {
         await ui('version').filter({hasText:hour === 9 ? '09:00' : '12:00'}).click()
         assert.equal(await ui('quote').innerText(),quote)
@@ -340,6 +353,9 @@ try {
       assert.equal(await ui('partial-week').count(),0)
       assert.deepEqual(site.opened,[])
     }
+  } else if (name === 'Q11b') {
+    const {checkPauseCoverage} = await import('./lifecycle.mjs')
+    await checkPauseCoverage({context,app,source,site,plan,search,empty,ui,click,expectCount,clock,capture})
   } else if (lifecycle) {
     const {checkLifecycle} = await import('./lifecycle.mjs')
     await checkLifecycle({name,context,app,popup,source,site,plan,search,empty,ui,click,expectCount,clock,grant,visit})
@@ -626,7 +642,16 @@ try {
 
   }
 } catch (error) {
-  console.error(name, { blockedRequests: site?.blocked.length, pageErrors: errors.length })
+  // Do not log page text, queries, origins, document ids or pairing material.
+  const views = await Promise.all(context.pages().filter(p => p.url() === origin + '/recall.html')
+    .map(p => p.evaluate(() => ({
+      visibility:document.visibilityState,
+      paired:!!document.querySelector('[data-testid="settings"]'),
+      grants:document.querySelectorAll('[data-testid^="grant-"]').length,
+      alert:!!document.querySelector('[role="alert"]'),
+      locked:!!document.querySelector('h1')?.textContent.includes('锁定')
+    })).catch(() => null)))
+  console.error(name, { blockedRequests: site?.blocked.length, pageErrors: errors.length, views })
   throw error
 } finally {
   await context.close()

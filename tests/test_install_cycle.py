@@ -211,6 +211,20 @@ if os.getenv("ONCESEEN_INSTALL_CYCLE") == "1":
             self.assertFalse(self.target.exists())
             self.assertFalse(self.menu.exists())
 
+        def test_changed_host_does_not_remove_the_other_registration(self):
+            install._install(BUNDLE, self.target, self.menu)
+            self.check_registration()
+            replaced, healthy = self.hosts
+            manifest = self.target / install.MANIFEST
+            install._Registry.publish(replaced, "other owner")
+            with self.assertRaises(FileExistsError):
+                install._uninstall(self.target, self.menu)
+            for name, value in ((replaced, "other owner"), (healthy, str(manifest))):
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, name) as key:
+                    self.assertEqual(winreg.QueryValueEx(key, ""), (value, winreg.REG_SZ))
+            install._Registry.publish(replaced, manifest)
+            self.check_registration()
+
         def test_helper_launch_failure_leaves_installation_usable(self):
             install._install(BUNDLE, self.target, self.menu)
             # First fail to start the helper, then abort with the helper already

@@ -73,6 +73,59 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(self.find("只查上周的 Agent 长期记忆文章")["period"], "week")
         self.assertEqual(self.find("只看上周的长期记忆", "all")["cards"][0]["event"], "v4")
 
+    def test_hard_week_survives_spacing_and_repeated_time_clues(self):
+        self.visit("new", A, ms(29), ["图二把长期记忆分为四类。"])
+        self.assertEqual(self.find("上周 “四类”")["cards"][0]["event"], "new")
+        for prefix in ("只查 上周", "仅限于上周", "仅在上周", "只 搜索　上星期", "上周，限于上周"):
+            with self.subTest(prefix=prefix):
+                result = self.find(prefix + " “四类”")
+                self.assertEqual((result["period"], result["cards"]), ("week", []))
+        self.assertEqual(self.find("只查 上周的四类", "today")["cards"][0]["event"], "new")
+
+    def test_competing_dates_require_a_choice_but_quoted_dates_are_literal(self):
+        self.visit("old", A, ms(24), ["今天的记忆。"])
+        self.visit("new", B, ms(29), ["上周的记忆。"])
+        for query in ("只看上周还是今天的记忆", "今天或上星期的记忆", "今日，只查 上周的记忆"):
+            with self.subTest(query=query):
+                result = self.find(query)
+                self.assertEqual(result.get("guidance"), "choosePeriod")
+                self.assertEqual((result["period"], result["start"], result["end"], result["cards"]),
+                                 ("auto", None, None, []))
+        for period, expected in (("week", ["old"]), ("today", ["new"]), ("all", ["new", "old"])):
+            cards = self.find("只看上周还是今天的记忆", period)["cards"]
+            self.assertEqual([c["event"] for c in cards], expected)
+        for query, expected in [('只看上周 "今天"', "old"), ("今天 “上周”", "new")]:
+            self.assertEqual([c["event"] for c in self.find(query)["cards"]], [expected])
+
+    def test_unquoted_hints_rank_matching_versions_and_paragraphs_without_relaxing_quotes(self):
+        self.visit("old", A, ms(24), ["长期记忆有多种分类。", "图二把长期记忆分为三类。"])
+        self.visit("new", A, ms(29), ["图二把长期记忆分为四类。"])
+        self.visit("other", B, ms(29, 9), ["另一份材料分为三类。"])
+        for query in ("“长期记忆” 三类", '三类 "长期记忆"'):
+            card, = self.find(query)["cards"]
+            self.assertEqual((card["event"], card["index"]), ("old", 1))
+            self.assertEqual(card["alternates"][0]["event"], "new")
+        self.assertEqual(self.find("“长期记忆” 四类")["cards"][0]["event"], "new")
+        self.assertEqual(self.find("“三类” “四类” 长期记忆")["cards"], [])
+        self.assertEqual(self.find("“短期记忆” 三类")["cards"], [])
+        self.assertEqual(self.find("“长期记忆” “五类”")["cards"], [])
+        self.assertEqual(self.find("只查 上周 “长期记忆” 四类")["cards"][0]["event"], "old")
+        self.assertEqual(self.find("上周 “长期记忆” 不是四类")["cards"][0]["event"], "old")
+
+    def test_recall_wording_cannot_outrank_a_quoted_match_in_the_preferred_week(self):
+        self.visit("old", A, ms(24))
+        self.visit("new", B, ms(29), [*PARTS, "好像打开了一篇文章，记得这句。"])
+        result = self.find("上周好像打开了一篇文章，记得这句“长期记忆”")
+        self.assertEqual([c["event"] for c in result["cards"]], ["old", "new"])
+
+    def test_a_hint_in_the_title_keeps_the_exact_body_quote_available_for_location(self):
+        self.visit("old", A, ms(24), ["前言。", "长期记忆可以分类。"], "长期记忆与海马")
+        card, = self.find("“长期记忆” 海马")["cards"]
+        self.assertNotIn("titleOnly", card)
+        self.assertEqual(card["index"], 1)
+        title, = self.find("“长期记忆与海马” 分类")["cards"]
+        self.assertTrue(title["titleOnly"])
+
     def test_grammatical_particle_is_not_a_third_independent_clue(self):
         self.base()
         # 工作记忆的容量 + 短期记忆 shares 期记、记忆、忆的, but neither Agent nor 长期.

@@ -36,6 +36,13 @@ class FakeRegistry:
     def publish(self, key, path):
         self.entries[key] = str(path)
 
+    def removable(self, key, path, *, installed=False):
+        if key not in self.entries:
+            return False
+        if installed and self.entries[key] != str(path):
+            raise FileExistsError
+        return True
+
     def release(self, key, path):
         if any(k.startswith(key + "\\") for k in self.entries):
             return
@@ -216,9 +223,37 @@ class InstallTests(unittest.TestCase):
         install._install(self.source, self.target, self.menu)
         receipt = self.target / install.RECEIPT
         digest = install._digest(receipt)
-        receipt.write_text("{}", encoding="utf-8")
-        with install._finish(self.target, digest, "") as helper:
+        # A valid receipt at the ready signal cannot authorize a later change.
+        with install._finish(self.target, digest, "", gate=True) as helper:
+            receipt.write_text("{}", encoding="utf-8")
+            with helper.stdin as signal:
+                signal.write(b"remove\n")
             self.assertNotEqual(helper.wait(timeout=20), 0)
+        self.assertTrue((self.target / install.EXE).is_file())
+        with self.assertRaises(install._HelperUnavailable):
+            install._finish(self.target, digest, "", gate=True)
+        self.assertTrue((self.target / install.EXE).is_file())
+
+    def test_helper_exits_before_ready_keeps_maintenance_and_registration(self):
+        # Creating powershell.exe can succeed even if the command never runs.
+        install._install(self.source, self.target, self.menu)
+        keys = self.registry.entries.copy()
+        with patch.object(install, "_FINISH", "exit 3"):
+            with self.assertRaises(install._HelperUnavailable):
+                with install._uninstall(self.target, self.menu) as helper:
+                    helper.wait(timeout=10)
+        self.assertEqual(self.registry.entries, keys)
+        self.assertCountEqual([p.name for p in self.menu.iterdir()], install.SHORTCUTS)
+        self.assertTrue((self.target / install.RECEIPT).is_file())
+
+    def test_missing_host_preserves_other_host_and_maintenance(self):
+        install._install(self.source, self.target, self.menu)
+        del self.registry.entries[install.HOST_KEYS[0]]
+        before = self.registry.entries.copy()
+        with self.assertRaises(FileNotFoundError):
+            install._uninstall(self.target, self.menu)
+        self.assertEqual(self.registry.entries, before)
+        self.assertCountEqual([p.name for p in self.menu.iterdir()], install.SHORTCUTS)
         self.assertTrue((self.target / install.EXE).is_file())
 
 

@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import HOSTS
+from . import HOSTS, coverage
 from .memory import ARTICLE, InvalidSource, Memory, _RETENTION_MS
 
 _ID = re.compile(r"[a-f0-9]{32,64}")
@@ -59,6 +59,7 @@ def _load_state(db):
         require(isinstance(state["grants"], dict) and (not state["grants"] or state["pair"]))
         for host, grant in state["grants"].items():
             require(host in HOSTS and _ID.fullmatch(grant["epoch"]) and type(grant["since"]) is int)
+            coverage.validate(grant, state["paused"])
         require(re.fullmatch("[a-f0-9]{32}", state["generation"]))
         wipe, target = state["wipe"], state["target"]
         if wipe is None:
@@ -146,6 +147,12 @@ class Service:
         if wipe is None:
             self._save(updated)
             return
+        if "host" in wipe or "start" in wipe:
+            now = self.clock()
+            updated["grants"] = {
+                host: coverage.clear(grant, wipe, now) if wipe.get("host") in (None, host) else grant
+                for host, grant in updated["grants"].items()
+            }
         # Even if the first access write fails, keep this process locked.
         self.state = dict(updated, wipe=wipe, target=secrets.token_hex(16))
         self._finish_wipe()
@@ -241,21 +248,24 @@ class Service:
             grants = self.state["grants"]
             if host in grants and grants[host]["epoch"] == epoch:
                 self._change({"host": host}, grants={h: g for h, g in grants.items() if h != host})
-        grants = self.state["grants"]
-        proof = m["proof"]
-        active = {h: g for h, g in grants.items() if proof.get(h) == g["epoch"]}
         now = self.clock()
+        grants = {h: coverage.prune(g, now) for h, g in self.state["grants"].items()}
         try:
             expired = self.memory._has_expired(now)
         except (sqlite3.Error, OSError):
             # Save the original exclusive cutoff. The clock may have moved
             # backwards by the time the next request can finish this deletion.
-            self._change({"end": now - _RETENTION_MS + 1})
+            self._change({"end": now - _RETENTION_MS + 1}, grants=grants)
             raise
         if expired:
             # A new visit can mask an expiry in the next reported count.
             # Invalidate in-flight results across every view of the old revision.
-            self._change({"end": now - _RETENTION_MS + 1})
+            self._change({"end": now - _RETENTION_MS + 1}, grants=grants)
+        elif grants != self.state["grants"]:
+            # Never let a failed settings write precede the expiry lock.
+            self._save(dict(self.state, grants=grants))
+        proof = m["proof"]
+        active = {h: g for h, g in grants.items() if proof.get(h) == g["epoch"]}
         if op == "rebuild":
             require(session.scopes[m["view"]] == "*" and active)
             self.memory.rebuild(hosts=list(active))
@@ -306,7 +316,10 @@ class Service:
             if host in grants:
                 require(grants[host]["epoch"] == m["epoch"])
             else:
-                self._change(grants={**grants, host: {"epoch": m["epoch"], "since": now}})
+                grant = {"epoch": m["epoch"], "since": now}
+                if self.state["paused"]:
+                    grant = coverage.toggle(grant, True, now)
+                self._change(grants={**grants, host: grant})
             return {}
         if op == "search":
             session.cards.pop(view, None)
@@ -325,7 +338,10 @@ class Service:
                 key = secrets.token_hex(16)
                 cards[key] = card
                 quote = card["title"] if card.get("titleOnly") else card["paragraphs"][card["index"]]
-                return dict(key=key, title=card["title"], at=card["at"], quote=quote, within=card["within"])
+                entry = dict(key=key, title=card["title"], at=card["at"], quote=quote, within=card["within"])
+                if card.get("titleOnly"):
+                    entry["titleOnly"] = True
+                return entry
 
             for card in result["cards"]:
                 # Every version has its own single-use ticket. Only the primary
@@ -336,9 +352,13 @@ class Service:
                     item.update(matchCount=card["matchCount"], alternates=[excerpt(v) for v in others])
                 public.append(item)
             session.cards[view] = time.monotonic() + _TTL, cards
-            uncovered = result["period"] in ("today", "week") and all(
-                active[h]["since"] >= result["end"] for h in allowed)
-            result.update(cards=public, query=query, uncovered=uncovered)
+            result.update(cards=public, query=query)
+            coverage.describe(result, {h: active[h] for h in allowed}, now)
+            # Coverage is independent of the search words. A visit in the
+            # window disproves a total gap, even at a shared millisecond.
+            if result["uncovered"] and any(self.memory.observed_during(
+                    host, result["start"], min(now + 1, result["end"])) for host in allowed):
+                result["uncovered"] = False
             return {"result": result, "ttlMs": _TTL * 1000}
         if op == "open":
             deadline, cards = session.cards[view]
@@ -352,7 +372,10 @@ class Service:
         require(scope == "*")
         if op == "pause":
             require(type(m["paused"]) is bool)
-            self._change(paused=m["paused"])
+            if self.state["paused"] != m["paused"]:
+                self._change(paused=m["paused"], grants={
+                    h: coverage.toggle(g, m["paused"], now) for h, g in grants.items()
+                })
         elif op == "forget":
             self._change(wipe_filter(m))
         else:

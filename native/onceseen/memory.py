@@ -17,8 +17,14 @@ ARTICLE = re.compile(r"https://(alpha\.test|beta\.test)/articles/[0-9]{1,16}")
 _HAN = r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]"
 _WORDS = re.compile(f"({_HAN}+)|[a-z0-9]+(?:\\+\\+|#)?")
 _QUOTES = re.compile(r'“([^”]+)”|"([^"]+)"')
-_WHEN = re.compile(r"(只|仅)?(?:限|看|查|搜|查询|搜索)?(上周|上星期|今天|今日)的?")
+_WHEN = re.compile(
+    r"(?:(?:还是|或者)\s*)?(?P<strict>[只仅]\s*)?"
+    r"(?:(?:查询|搜索|查看|查找|检索|看|查|搜|(?P<limit>限))\s*)?(?:[于在]\s*)?"
+    r"(?P<date>上周|上个?星期|今天|今日)(?:\s*的)?"
+)
 _PREFACE = re.compile(r"^\s*(?:我)?(?:好像|记得|似乎)(?:打开|看|读|浏览)(?:了|过)")
+_FILLER = re.compile(r"[这那哪一](?:篇|句)|文章|记得|好像|似乎|提到")
+_NEGATION = re.compile(r"不是|不含|不要|没有|排除|不包括")
 
 
 def _normal(text):
@@ -36,15 +42,19 @@ def _tokens(text):
             yield word.group()
 
 
-def _window(period, text, now, tz):
+def _window(period, outside, now, tz):
     if period == "auto":
-        match = _WHEN.search(_QUOTES.sub("", text))
-        if not match:
-            period = "all"
-        elif match[2] in ("今天", "今日"):
-            period = "today"
-        else:
-            period = "week" if match[1] else "prefer"
+        dates = set()
+        strict = False
+        for match in _WHEN.finditer(outside):
+            dates.add("today" if match["date"] in ("今天", "今日") else "week")
+            if match["strict"] or match["limit"]:
+                strict = True
+        if len(dates) > 1:
+            return "auto", None, None
+        period = next(iter(dates), "all")
+        if period == "week" and not strict:
+            period = "prefer"
     if period == "all":
         return period, None, None
     if period not in ("week", "today", "prefer"):
@@ -140,26 +150,29 @@ def _create_index(db, table):
     db.execute(f"INSERT INTO {table}({table}, rank) VALUES ('secure-delete', 1)")
 
 
-def _match(words, phrases, title, paragraphs):
+def _match(words, phrases, scoring, title, paragraphs):
     # FTS is candidate generation only. Recheck quoted phrases and exact tokens on
     # this version. A clue may cross sections, but a quoted sentence may not.
     normalized = [_normal(text) for text in [title, *paragraphs]]
     if any(not any(phrase in part for part in normalized) for phrase in phrases):
         return None
-    hits = [words.intersection(_tokens(text)) for text in normalized]
+    hits = [scoring.intersection(_tokens(text)) for text in normalized]
     matched = set().union(*hits)
     # One shared three-character suffix (e.g. 长期记忆 vs 短期记忆)
     # already contributes two overlapping bigrams. Require one more clue
     # for a longer search. Keep one- and two-term searches possible.
-    if len(matched) < min(3, len(words)):
+    if len(matched & words) < min(3, len(words)):
         return None
-    index = max(range(len(paragraphs)), key=lambda i: (
-        sum(p in normalized[i + 1] for p in phrases), len(hits[i + 1])
-    ))
-    title_only = (matched == hits[0] and hits[index + 1] != matched) or (
-        bool(phrases) and not any(p in normalized[index + 1] for p in phrases)
-    )
-    return len(matched), index, title_only
+    body = range(1, len(normalized))
+    if phrases:
+        # A hint in the title should not hide an equally literal body quote.
+        exact = [sum(p in part for p in phrases) for part in normalized]
+        best = max(body, key=lambda i: (exact[i], len(hits[i])))
+        title_only = exact[0] > exact[best]
+    else:
+        best = max(body, key=lambda i: len(hits[i]))
+        title_only = matched == hits[0] and hits[best] != matched
+    return len(matched), best - 1, title_only
 
 
 class Memory:
@@ -229,6 +242,12 @@ class Memory:
         return self._db.execute("""
             SELECT count(*) FROM events JOIN versions ON version=id WHERE host=?
         """, (host,)).fetchone()[0]
+
+    def observed_during(self, host: str, start: int, end: int) -> bool:
+        return self._db.execute("""
+            SELECT 1 FROM versions JOIN events ON version=id
+            WHERE host=? AND at>=? AND at<? LIMIT 1
+        """, (host, start, end)).fetchone() is not None
 
     def valid(self, event: str) -> bool:
         return self._db.execute("SELECT 1 FROM events WHERE event=?", (event,)).fetchone() is not None
@@ -332,11 +351,14 @@ class Memory:
     def search(self, *, hosts: list[str], query: str, now: int, period: str) -> dict:
         self.expire(now)
         text = _normal(query)
-        period, start, end = _window(period, text, now, self._tz)
+        outside = _QUOTES.sub("…", text)
+        period, start, end = _window(period, outside, now, self._tz)
         result = dict(cards=[], ambiguous=False, period=period, start=start, end=end)
+        if period == "auto":
+            return dict(result, guidance="choosePeriod")
         phrases = [a or b for a, b in _QUOTES.findall(text)]
-        clues = " ".join(phrases) if phrases else _WHEN.sub(" ", text)
-        words = set(_tokens(clues))
+        clues = _WHEN.sub(" ", outside)
+        words = set(_tokens(" ".join(phrases) if phrases else clues))
         # In a long descriptive query, 记忆的… contributes 忆的 regardless of
         # topic. Do not let that boundary supply the deciding clue. Keep
         # short and explicitly quoted input literal.
@@ -346,7 +368,13 @@ class Memory:
             informative = {word for word in _tokens(_PREFACE.sub("", clues)) if "的" not in word}
             if len(informative) >= 3:
                 words = informative
-        if not words or len(words) > 128:
+        # All quotes remain mandatory in one version. Outside words only help
+        # rank those versions and select an excerpt. Avoid rewarding negations.
+        scoring = words
+        if phrases and not _NEGATION.search(clues):
+            hints = _FILLER.sub(" ", _PREFACE.sub("", clues))
+            scoring = words.union(word for word in _tokens(hints) if "的" not in word)
+        if not words or len(scoring) > 128:
             # No MATCH will be issued. An empty answer would imply we searched.
             return dict(result, guidance="shorten" if words else "addWords")
         # Only bounded, quoted tokens from our tokenizer enter MATCH. No query
@@ -370,7 +398,7 @@ class Memory:
             for host, table in partitions.items():
                 if self._checked.get(host) != data_version:
                     _check_index(db, host, table)
-            groups = self._candidates(partitions, params, words, phrases)
+            groups = self._candidates(partitions, params, words, phrases, scoring)
             winners = nlargest(3, groups.values(), key=lambda group: group.rank)
             result["cards"] = [self._card(group) for group in winners]
             result["ambiguous"] = len(winners) >= 2 and winners[0].rank[:2] == winners[1].rank[:2]
@@ -394,7 +422,7 @@ class Memory:
             main.update(alternates=others, matchCount=group.count)
         return main
 
-    def _candidates(self, partitions, params, words, phrases):
+    def _candidates(self, partitions, params, words, phrases, scoring):
         start, end = params["start"], params["end"]
         best = {}
         for host, table in partitions.items():
@@ -414,7 +442,7 @@ class Memory:
             """, {**params, "host": host})
             for row in rows:
                 paragraphs = _paragraphs(host, row)
-                match = _match(words, phrases, row["title"], paragraphs)
+                match = _match(words, phrases, scoring, row["title"], paragraphs)
                 if not match:
                     continue
                 score, index, title_only = match

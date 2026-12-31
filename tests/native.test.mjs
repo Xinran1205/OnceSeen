@@ -47,6 +47,7 @@ function fixture(t) {
   const sent = []
   let drop = false
   let unavailable = false
+  let paired = true
   globalThis.chrome = {
     storage,
     permissions: { contains: async ({ origins }) => allowed.has(new URL(origins[0]).hostname) },
@@ -65,7 +66,12 @@ function fixture(t) {
               } else if (unavailable && message.op === 'hello') {
                 unavailable = false
                 onMessage.fire({ ok:false, error:'storage' })
-              } else onMessage.fire({ ok: true, paired: true })
+              } else if (!paired && message.op === 'begin') {
+                onMessage.fire({ ok:true, pairCode:'123456' })
+              } else {
+                if (message.op === 'confirm') paired = true
+                onMessage.fire({ ok:true, paired })
+              }
             })
           }
         }
@@ -74,6 +80,7 @@ function fixture(t) {
   }
   return {
     storage, allowed, sent,
+    unpair() { paired = false },
     failHandshake() { unavailable = true },
     dropReply() { drop = true },
     async worker({ restart = false } = {}) {
@@ -84,6 +91,31 @@ function fixture(t) {
     }
   }
 }
+
+test('明确解绑清空后用同一配置重新配对，不能继承旧站点或提示恢复已清空的记录', async t => {
+  const f = fixture(t)
+  const original = await f.worker()
+  const epoch = await original.authorize(alpha)
+  await original.authorize(beta)
+  await original.revoke(beta)
+  original.close()
+  f.unpair()
+  const link = await f.worker({restart:true})
+  assert.equal(link.paired,false)
+  assert.equal(link.held[alpha],epoch)
+  assert.ok(f.storage.local.data.removed[beta])
+  await link.call('begin')
+  await link.call('confirm')
+  assert.equal(link.paired,true)
+  await link.call('status')
+  assert.deepEqual(f.sent.at(-1).proof,{})
+  assert.deepEqual(f.sent.at(-1).removed,{})
+  assert.deepEqual(link.held,{})
+  link.close()
+  const fresh = await f.worker()
+  assert.deepEqual(fresh.held,{})
+  assert.notEqual(await fresh.authorize(alpha),epoch)
+})
 
 test('库不可用时结束失败的握手，重试从新连接的序号零开始', async t => {
   const f = fixture(t)
@@ -228,4 +260,72 @@ test('验权中途撤销或确认站点，正在处理的请求不得借用新�
   assert.deepEqual(f.sent.at(-1).removed, { [alpha]: a })
   await link.call('status')
   assert.deepEqual(f.sent.at(-1).proof, { [beta]: b })
+})
+
+test('启动仍在排队时锁定，旧启动不发握手，新启动可用', async t => {
+  const f = fixture(t)
+  const link = new Native(() => {})
+  const pending = link.connect()
+  link.close()
+  await assert.rejects(pending, Disconnected)
+  assert.deepEqual(f.sent, [])
+  await link.connect()
+  assert.deepEqual(f.sent.map(m => m.op), ['hello'])
+})
+
+test('确认旧授权时断桥重连，迟到的许可检查不能解锁原记录', async t => {
+  const f = fixture(t)
+  const first = await f.worker()
+  const epoch = await first.authorize(alpha)
+  first.close()
+  const link = await f.worker({ restart: true })
+  const checked = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const contains = chrome.permissions.contains
+  chrome.permissions.contains = () => {
+    started.resolve()
+    return checked.promise
+  }
+  const pending = link.authorize(alpha)
+  await started.promise
+  link.close()
+  await link.connect()
+  checked.resolve(true)
+  await assert.rejects(pending, Disconnected)
+  chrome.permissions.contains = contains
+  await link.call('status')
+  assert.deepEqual(f.sent.at(-1).proof, {})
+  assert.deepEqual(link.held, { [alpha]: epoch })
+  assert.equal(await link.authorize(alpha), epoch)
+})
+
+test('确认仍在写入时锁屏，重连和后台重启都不能借用未完成的确认', async t => {
+  const f = fixture(t)
+  const first = await f.worker()
+  const epoch = await first.authorize(alpha)
+  first.close()
+  const link = await f.worker({ restart: true })
+  const started = Promise.withResolvers()
+  const saved = Promise.withResolvers()
+  const write = f.storage.session.set
+  f.storage.session.set = async data => {
+    started.resolve()
+    await saved.promise
+    return write(data)
+  }
+  const pending = link.authorize(alpha)
+  await started.promise
+  link.close()
+  await link.connect()
+  const status = link.call('status')
+  saved.resolve()
+  await assert.rejects(pending, Disconnected)
+  await status
+  assert.deepEqual(f.sent.at(-1).proof, {})
+  assert.deepEqual(link.held, { [alpha]: epoch })
+  link.close()
+  const again = await f.worker()
+  await again.call('status')
+  assert.deepEqual(f.sent.at(-1).proof, {})
+  assert.equal(await again.authorize(alpha), epoch)
 })

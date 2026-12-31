@@ -17,6 +17,8 @@ export class Native {
   grants: Grants = {}
   held: Grants = {}
   private removed: Grants = {}
+  private generation = 0
+  private confirming = new Map<string,string|undefined>()
   private seq = 0
   private fail?: () => void
   private wait: Promise<unknown> = Promise.resolve()
@@ -27,6 +29,13 @@ export class Native {
 
   constructor(private onLost: () => void) {
     this.ready = this.load()
+  }
+
+  // A close also cancels startup work queued before a port existed.
+  get session() { return this.generation }
+
+  requireSession(session:number) {
+    if (session !== this.generation) throw new Disconnected()
   }
 
   private async load() {
@@ -62,21 +71,33 @@ export class Native {
   }
 
   async authorize(host:string) {
+    const session = this.session
     await this.ready
+    this.requireSession(session)
+    if (!this.paired) throw new Refused()
     if (!sites.includes(host)) throw new Refused()
     // 先确认旧代次已封锁，避免再一次撤销覆盖尚未同步的代次。
     if (this.removed[host]) await this.call('status')
-    if (!await permitted(host)) {
+    const allowed = await permitted(host)
+    this.requireSession(session)
+    if (!allowed) {
       await this.revoke(host)
       throw new Refused()
     }
-    if (this.removed[host]) throw new Refused()
-    const epoch = this.grants[host] ?? this.held[host] ?? id()
+    if (this.removed[host] || this.confirming.has(host)) throw new Refused()
+    if (this.grants[host]) return this.grants[host]
+    this.confirming.set(host,this.held[host])
+    const epoch = this.held[host] ?? id()
     this.grants[host] = epoch
     delete this.held[host]
-    await this.save()
-    if (this.grants[host] !== epoch) throw new Refused()
-    return epoch
+    try {
+      await this.save()
+      this.requireSession(session)
+      if (this.grants[host] !== epoch) throw new Refused()
+      return epoch
+    } finally {
+      if (session === this.session) this.confirming.delete(host)
+    }
   }
 
   async revoke(host:string) {
@@ -93,8 +114,20 @@ export class Native {
 
   close() {
     const port = this.port
+    this.generation++
     this.port = undefined
     this.paired = false
+    // A session write may already be in progress. Restore the previous hold
+    // immediately, then serialize the correction before any fresh proof.
+    if (this.confirming.size) {
+      for (const [host,held] of this.confirming) {
+        if (!this.grants[host]) continue // A concurrent revocation wins.
+        delete this.grants[host]
+        if (held) this.held[host] = held
+      }
+      this.confirming.clear()
+      void this.save().catch(() => {}) // A failed save keeps this.saving rejected.
+    }
     this.fail?.()
     port?.disconnect()
     this.onLost()
@@ -105,7 +138,9 @@ export class Native {
     if (!port) throw new Disconnected()
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => this.close(), 15000)
+      const fail = () => done()
       const done = (reply?: Reply) => {
+        if (this.fail !== fail) return
         clearTimeout(timeout)
         this.fail = undefined
         port.onMessage.removeListener(done)
@@ -114,7 +149,7 @@ export class Native {
         else resolve(reply)
       }
       port.onMessage.addListener(done)
-      this.fail = () => done()
+      this.fail = fail
       try { port.postMessage({...data, v:1, seq:this.seq++}) }
       catch { this.close() }
     })
@@ -127,8 +162,10 @@ export class Native {
   }
 
   connect() {
+    const session = this.session
     return this.serialize(async () => {
       await this.ready
+      this.requireSession(session)
       if (!this.port) {
         const port = this.port = chrome.runtime.connectNative('com.onceseen.recall_lab')
         this.seq = 0
@@ -138,6 +175,7 @@ export class Native {
         })
         try {
           const hello = await this.exchange({op:'hello',token:this.token})
+          this.requireSession(session)
           this.paired = !!hello.paired
         } catch (error) {
           if (this.port === port) this.close()
@@ -154,7 +192,17 @@ export class Native {
       if (!expected || this.port !== expected) throw new Disconnected()
       if (op === 'begin' || op === 'confirm') {
         const reply = await this.exchange({op})
-        if (reply.paired) this.paired = true
+        if (this.port !== expected) throw new Disconnected()
+        if (op === 'confirm' && reply.paired) {
+          // A successful new pairing starts with an empty native collection.
+          // The same Chrome profile can still have the former pairing's flags.
+          this.grants = {}
+          this.held = {}
+          this.removed = {}
+          await this.save()
+          if (this.port !== expected) throw new Disconnected()
+          this.paired = true
+        }
         return reply
       }
       if (!this.paired) throw new Refused()
@@ -178,6 +226,7 @@ export class Native {
         }
         await this.save()
       }
+      if (this.port !== expected) throw new Disconnected()
       return reply
     })
   }
