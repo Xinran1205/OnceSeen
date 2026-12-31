@@ -8,11 +8,11 @@
 $env:OPENSPEC_TELEMETRY = '0'
 $env:Path = "$(Resolve-Path 'tools/quality/node_modules/.bin');$env:Path"
 openspec.cmd --version
-openspec.cmd status --change recall-visited-article
-openspec.cmd validate recall-visited-article --strict --no-interactive
+openspec.cmd status --change extend-recall-evidence
+openspec.cmd validate extend-recall-evidence --strict --no-interactive
 ```
 
-[OpenSpec 2.5.0](https://github.com/Fission-AI/OpenSpec/releases/tag/v2.5.0) 由[锁文件](../tools/quality/package-lock.json)固定。上例按活动变更替换名称。官方七项技能保留生成状态，升级先在独立工作区比对 `openspec init --tools codex --scope project --language zh-CN --profile core --no-animation` 的结果，核对项目作用域、任务识别与归档。业务约束写在[项目配置](../openspec/config.yaml)。
+[OpenSpec 2.5.0](https://github.com/Fission-AI/OpenSpec/releases/tag/v2.5.0) 由[锁文件](../tools/quality/package-lock.json)固定。上例按[交接](../HANDOFF.md#下一步)指定的变更替换名称。只核对原现场验收时选 `recall-visited-article`。官方七项技能保留生成状态，升级先在独立工作区比对 `openspec init --tools codex --scope project --language zh-CN --profile core --no-animation` 的结果，核对项目作用域、任务识别与归档。业务约束写在[项目配置](../openspec/config.yaml)。
 
 ## 工作如何推进
 
@@ -21,6 +21,14 @@ openspec.cmd validate recall-visited-article --strict --no-interactive
 3. **先写独立判据。** 获准实施后，从合成输入和预期开始。让错引、撤权后迟到或删除复活的坏例子确实失败，再接通最短用户流程。逐段验证，修复后保留原断言，并对整轮差异做回归。
 4. **独立复核。** 从用户入口跟到实际落点或持久状态。检查是否只看返回码、两路共用错误答案、漏掉未采集和超时。报告位置、影响、复现、预期与实际。不能用模拟覆盖真实边界。
 5. **交接。** 更新事实原文与图，复核[教材影响](#工程案例与独立教材)。清单只勾有证据的项。验收后按授权同步与归档，并改好活动变更链接。提交、推送、发布分别核对授权。
+
+### 一轮开发做到哪里
+
+按[路线](roadmap.md)选择一个用户能走完的流程，先查其提案、场景、设计和未完成任务。清单分组用于确定依赖，在已授权范围内可连续完成相关项。原行为有误时先按原判据修复，新增行为按对应提案验收。尚无同步规格时合读活动变更，不把后续功能塞进原清单，也不用新演示抵扣原有现场验收。等待现场、独立验收人或外部授权时，标明缺口与继续条件，推进不依赖它的工作。
+
+- **验证随风险安排。** 先复现关键错误，授权、原件关联、删除和不可逆副作用在依赖它们之前验证。普通交互按一条可走通的路径集成，阶段末按累计影响统一回归。复用同一构建和条件下已有结果，修复后重验受影响路径。
+- **控制重复投入。** 优先扩充能揭露错误的现有例题。新增驱动前说明原有入口漏掉什么，以及结果会改变哪个决定。缺少真人或系统现场时，重复模拟不能关闭缺口。连续两轮围绕同一设施时，先核对用户多完成了哪一步，再决定是否继续。
+- **回看开发精力。** 跨多轮可参考产品交互 45%、检索与原生能力 25%、关键验证 20%、调研复核与知识沉淀 10%。仅供发现偏向，不按行数、提交、Token 或单轮配额计分。优先保护可信度，不能为比例削减必要验证或提前引入模型。
 
 ## 检查覆盖
 

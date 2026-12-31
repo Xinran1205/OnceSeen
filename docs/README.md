@@ -15,7 +15,7 @@
 | 平台实际能力、安装与恢复 | [AgentFlow 契约与复跑](integrations/agentflow.md) · [首轮双路实测](integrations/delivery.md) · [后台联调条件](roadmap.md#怎样比较执行路径) · [批次判分](evaluation.md#后台批次怎样验收) |
 | 最近完成什么，怎样继续 | [短交接](../HANDOFF.md) · [协作约定](../AGENTS.md) · [工作流](workflow.md) |
 
-**首项本机找回正在实施。** [提案](../openspec/changes/recall-visited-article/proposal.md)定范围，[场景](../openspec/changes/recall-visited-article/specs/article-recall/spec.md)定可见行为，[设计](../openspec/changes/recall-visited-article/design.md)说明实现边界，[任务](../openspec/changes/recall-visited-article/tasks.md)记录每步交付。
+**本机找回分开验收。** [继续查找与辨认原段](../openspec/changes/extend-recall-evidence/proposal.md)是下一项提案，见[开发顺序](roadmap.md#下一轮怎样交付)。已有本机能力与现场验收沿用原变更。 [提案](../openspec/changes/recall-visited-article/proposal.md)定范围，[场景](../openspec/changes/recall-visited-article/specs/article-recall/spec.md)定可见行为，[设计](../openspec/changes/recall-visited-article/design.md)说明实现边界，[任务](../openspec/changes/recall-visited-article/tasks.md)记录每步交付。
 
 [首轮联调提案](../openspec/changes/verify-recall-delivery/proposal.md)中的“尚未实施”记录提案时点。当前范围查[清单](../openspec/changes/verify-recall-delivery/tasks.md)，成功、提前中止和未测项见上表首轮实测。
 
