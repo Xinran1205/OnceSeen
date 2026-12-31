@@ -7,11 +7,14 @@ import shutil
 import tempfile
 import time
 import unittest
+from contextlib import chdir, closing
 from unittest.mock import patch
 
 from drive_maintenance import drive_maintenance
 
 import pythoncom
+import win32con
+import win32file
 from win32com.shell import shell
 
 from onceseen import HOST_NAME, ORIGIN, install, maintenance
@@ -140,6 +143,48 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(link.read_bytes(), b"replacement")
         self.assertEqual(self.registry.entries, before)
 
+    def test_unlisted_empty_directory_stops_uninstall(self):
+        install._install(self.source, self.target, self.menu)
+        keys = self.registry.entries.copy()
+        extra = self.target / "_internal" / "extra" / "empty"
+        extra.mkdir(parents=True)
+        with patch.object(install, "_finish") as spawn:
+            with self.assertRaises(ValueError):
+                install._uninstall(self.target, self.menu)
+            spawn.assert_not_called()
+        self.assertTrue(extra.is_dir())
+        self.assertEqual(self.registry.entries, keys)
+        self.assertCountEqual([p.name for p in self.menu.iterdir()], install.SHORTCUTS)
+
+    def test_busy_paths_keep_installation_intact_until_retry(self):
+        install._install(self.source, self.target, self.menu)
+
+        def snapshot():
+            return {p: install._digest(p) for root in (self.target, self.menu) for p in install._files(root)}
+
+        before, keys = snapshot(), self.registry.entries.copy()
+        for blocked in (self.target / "_internal", self.target, self.menu,
+                        self.target / "_internal" / "runtime.dll", self.target / install.RECEIPT,
+                        self.menu / list(install.SHORTCUTS)[-1]):
+            # Permit listing and hashing but deny deletion. Directories need
+            # FILE_FLAG_BACKUP_SEMANTICS even when opened with ordinary access.
+            handle = win32file.CreateFile(str(blocked), win32con.GENERIC_READ,
+                                          win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE,
+                                          None, win32con.OPEN_EXISTING, win32con.FILE_FLAG_BACKUP_SEMANTICS, None)
+            with closing(handle), patch.object(install, "_finish") as spawn:
+                with self.assertRaises(PermissionError):
+                    install._uninstall(self.target, self.menu)
+                spawn.assert_not_called()
+                self.assertEqual(self.registry.entries, keys)
+                self.assertEqual(snapshot(), before)
+        finish = install._finish
+        with patch.object(install, "_finish", lambda root, digest, pid, **opts: finish(root, digest, "", **opts)):
+            with install._uninstall(self.target, self.menu) as helper:
+                self.assertEqual(helper.wait(timeout=20), 0)
+        self.assertEqual(self.registry.entries, self.initial)
+        self.assertFalse(self.menu.exists())
+        self.assertFalse(self.target.exists())
+
     def test_shortcuts_and_post_exit_cleanup_in_isolated_folder(self):
         independent = self.base / "data"
         independent.write_bytes(b"untouched")
@@ -150,8 +195,13 @@ class InstallTests(unittest.TestCase):
             link.QueryInterface(pythoncom.IID_IPersistFile).Load(str(self.menu / name))
             self.assertEqual(link.GetArguments(), arg)
             self.assertEqual(Path(link.GetPath(0)[0]), self.target / install.EXE)
-        with patch.object(install, "_finish") as spawn:
-            install._uninstall(self.target, self.menu)
+        # Like a Shell launch, start in the directory that must be removed.
+        with (chdir(self.target), patch.object(install.sys, "executable", str(self.target / install.EXE)),
+              patch.object(install, "_locations", return_value=(self.target, self.menu)),
+              patch.object(install, "_message", return_value=True),
+              patch.object(install, "_finish") as spawn):
+            self.assertEqual(install.uninstall_ui(), 0)
+            self.assertFalse(Path.cwd().is_relative_to(self.target))
         self.assertFalse(self.menu.exists())
         self.assertEqual(self.registry.entries, self.initial)
         root, digest, _ = spawn.call_args.args

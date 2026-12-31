@@ -11,11 +11,14 @@ import subprocess
 import sys
 import tempfile
 import winreg
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 
 import pythoncom
+import pywintypes
 import win32api
 import win32con
+import win32file
+import winerror
 from win32com.shell import shell, shellcon
 
 from . import HOST_NAME, ORIGIN
@@ -158,12 +161,19 @@ def _check_path(path):
         raise ValueError("不处理链接或重解析点。")
 
 
-def _files(root):
+def _files(root, *, installed_dirs=None):
     _check_path(root)
-    for entry in root.iterdir():
+    entries = list(root.iterdir())
+    if installed_dirs is not None:
+        # Installation creates directories only to contain a receipt-listed file.
+        # An additional empty subtree cannot be removed by the delayed helper.
+        if not entries:
+            raise ValueError("程序目录中有额外的空文件夹。")
+        installed_dirs.append(root)
+    for entry in entries:
         _check_path(entry)
         if entry.is_dir():
-            yield from _files(entry)
+            yield from _files(entry, installed_dirs=installed_dirs)
         else:
             yield entry
 
@@ -326,6 +336,34 @@ def _finish(target, digest, pid, *, gate=False):
     )
 
 
+def _check_not_in_use(target, menu, files, directories):
+    # DELETE access alone can succeed for mapped executables, even our own.
+    # Inspect only same-name candidates, without reading any command lines.
+    import win32process
+    import win32ts
+
+    for _, pid, name, _ in win32ts.WTSEnumerateProcesses():
+        if pid == os.getpid() or not name or name.casefold() != EXE.casefold():
+            continue
+        with closing(win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)) as process:
+            if (target / EXE).samefile(win32process.GetModuleFileNameEx(process, 0)):
+                raise PermissionError("已安装的程序仍在运行。")
+
+    # Hash checks allow shared readers. Also test delete access before touching
+    # either registration or shortcut. No delete-on-close flag, no file writes.
+    share = win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE
+    # FILE_FLAG_BACKUP_SEMANTICS permits opening directories with CreateFile.
+    flags = win32file.FILE_FLAG_OPEN_REPARSE_POINT | win32con.FILE_FLAG_BACKUP_SEMANTICS
+    paths = [*directories, menu, target / RECEIPT, *(target / f for f in files), *(menu / name for name in SHORTCUTS)]
+    for path in paths:
+        try:
+            win32file.CreateFile(str(path), win32con.DELETE, share, None, win32con.OPEN_EXISTING, flags, None).Close()
+        except pywintypes.error as error:
+            if error.winerror != winerror.ERROR_SHARING_VIOLATION:
+                raise
+            raise PermissionError("安装文件、目录或快捷方式仍在使用。") from error
+
+
 def _uninstall(target, menu):
     _check_path(target)
     _check_path(menu)
@@ -334,7 +372,9 @@ def _uninstall(target, menu):
     digest = _digest(receipt)
     owner = json.loads(receipt.read_text("utf-8"))
     # Build paths from our fixed locations, never from a supplied absolute path.
-    actual = {str(p.relative_to(target)): _digest(p) for p in _files(target) if p != receipt}
+    directories = []
+    actual = {str(p.relative_to(target)): _digest(p)
+              for p in _files(target, installed_dirs=directories) if p != receipt}
     if (actual != owner["files"] or EXE not in actual or MANIFEST not in actual
             or not all(k in owner["keys"] for k in HOST_KEYS)):
         raise ValueError("程序目录或安装记录有变动。")
@@ -342,6 +382,7 @@ def _uninstall(target, menu):
         _check_path(menu / name)
         if _digest(menu / name) != owner["links"][name]:
             raise ValueError("快捷方式已变动。")
+    _check_not_in_use(target, menu, actual, directories)
     # Launch first so a missing or blocked helper cannot strand a working
     # installation without its registrations or maintenance shortcuts. EOF
     # without the explicit signal also prevents deletion on cancellation.
@@ -369,8 +410,15 @@ def uninstall_ui():
                         "\n本机资料、配对设置和浏览器扩展不会自动清除。需要清除时，请先取消并从开始菜单打开试验维护。"
                         "\n\n请先移除试验扩展，关闭浏览器并等待 10 秒。确认继续卸载？", True):
             return 0
+        # The installed shortcut starts in target. Release our own working
+        # directory before checking for other processes holding it open.
+        os.chdir(win32api.GetSystemDirectory())
         _uninstall(target, menu)
         return 0
+    except PermissionError:
+        _message("卸载未完成。请关闭试验浏览器和曾见维护窗口，等待 10 秒后重试。"
+                 "若仍无法卸载，请检查文件占用和目录权限。")
+        return 1
     except Exception:
         _message("卸载未完成。请检查安装目录、快捷方式和宿主注册是否变化。不会覆盖其他安装。")
         return 1

@@ -112,8 +112,16 @@ if os.getenv("ONCESEEN_INSTALL_CYCLE") == "1":
                 try:
                     port = Port(child)
                     self.assertEqual(port.send("hello", token="1" * 32), {"ok": True, "paired": False})
+                    self.addCleanup(self.wait_for_exit)
                     elapsed = time.perf_counter() - started
                     peak = win32process.GetProcessMemoryInfo(child._handle)["PeakWorkingSetSize"]
+                    # This bridge and its service are executing the installed image.
+                    # Users can still reach the uninstaller during that time.
+                    with patch.object(install, "_finish") as spawn:
+                        with self.assertRaises(PermissionError):
+                            install._uninstall(self.target, self.menu)
+                        spawn.assert_not_called()
+                    self.assertEqual(self.check_registration(), exe)
                     self.assertEqual(port.send("search", query="合成", period="all"), DENIED)
                     self.assertEqual(child.communicate(timeout=10), (b"", b""))
                     self.assertEqual(child.returncode, 0)
@@ -122,6 +130,13 @@ if os.getenv("ONCESEEN_INSTALL_CYCLE") == "1":
                         child.kill()
                         child.wait(timeout=5)
             self.assertTrue((self.home / "writer.lock").exists())
+            self.wait_for_exit()
+            return elapsed, peak
+
+        def wait_for_exit(self):
+            # Also run on assertion failures before TemporaryDirectory cleanup.
+            if not (self.home / "writer.lock").exists():
+                return
             for _ in range(150):
                 with transport.writer_guard(self.home) as free:
                     if free:
@@ -129,7 +144,6 @@ if os.getenv("ONCESEEN_INSTALL_CYCLE") == "1":
                 time.sleep(0.1)
             self.assertTrue(free)
             time.sleep(0.25)
-            return elapsed, peak
 
         def test_install_run_duplicate_uninstall(self):
             started = time.perf_counter()
