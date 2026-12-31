@@ -18,7 +18,7 @@ const lifecycle = ['Q10','Q11','Q16'].includes(name)
 const recovery = ['Q12','Q12b','Q12c','W02'].includes(name)
 const permissions = ['W01a','W01b','W01c','W01d'].includes(name)
 assert.ok(extension && data && (retrieval || lifecycle || permissions || recovery ||
-  ['Q00','Q01','Q02','Q09','Q17','Q17b','W03'].includes(name)),
+  ['Q00','Q01','Q02','Q02b','Q09','Q17','Q17b','W03'].includes(name)),
   'node tests/browser.mjs <extension dir> <test-data dir> <case>')
 const dist = resolve(extension)
 if (evidence) {
@@ -29,7 +29,7 @@ if (evidence) {
 assert.ok(existsSync(join(dist, 'manifest.json')), '缺少已构建的扩展')
 assert.ok(existsSync(join(data, '.lab')), '拒绝使用没有 .lab 标记的数据目录')
 const plan = name === 'Q17b' ? scenario('Q17', { swapped: false }) :
-  scenario(lifecycle || permissions || recovery || ['Q09','W03'].includes(name) ? 'Q01' : name)
+  scenario(lifecycle || permissions || recovery || ['Q02b','Q09','W03'].includes(name) ? 'Q01' : name)
 const origin = 'chrome-extension://jegcpgkdemfcjpbmigmlkikagjpmbomk'
 const clock = async ms => {
   const retries = await setClock(data, ms)
@@ -262,18 +262,52 @@ try {
   }
 
   if (demo || mode === '--check-demo') {
+    site.show({...plan.pages.B1, p2:'改稿将长期记忆分为四类。'})
+    await source.bringToFront()
+    await source.goto(plan.pages.B1.url)
+    await expectCount('beta.test',2)
+    assert.deepEqual(site.opened.splice(0),[plan.pages.B1.url])
     assert.equal((await search(plan.query))[0].url, 'https://alpha.test/articles/17')
+    assert.equal(await ui('version').count(), 2)
     console.log('已准备合成记录。点击打开原页，或清空后试搜“记忆”。关闭完整搜索页结束演示，最长 10 分钟。')
     if (!demo) setTimeout(() => void app.close(), 300)
     await app.waitForEvent('close', {timeout:600_000}).catch(e => {
       if (e.name !== 'TimeoutError' && !app.isClosed()) throw e
     })
+  } else if (name === 'Q02b') {
+    const {checkVersions} = await import('./landing.mjs')
+    await checkVersions({context,popup,app,source,site,plan,search,click,ui,expectCount,capture})
   } else if (name === 'W03') {
     const {checkSession} = await import('./session.mjs')
     await checkSession({context,popup,app,origin,site})
   } else if (retrieval) {
     const {checkRetrieval} = await import('./retrieval.mjs')
     await checkRetrieval({name,app,plan,search,empty,site,ui})
+    if (name === 'Q03') {
+      for (const host of ['beta.test','alpha.test','']) {
+        await ui('site-filter').selectOption(host)
+        await app.locator('[data-testid="results"][data-period="prefer"]').waitFor()
+        const addresses = await ui('card').evaluateAll(items => items.map(c => c.dataset.url).sort())
+        const both = ['https://alpha.test/articles/17','https://beta.test/articles/42']
+        assert.deepEqual(addresses,host ? both.filter(url => new URL(url).host === host) : both)
+        assert.equal((await ui('results').innerText()).includes('哪个站点'), !host)
+        assert.equal(await ui('query').inputValue(),plan.query)
+      }
+      await click('revoke-beta.test')
+      await click('confirm')
+      await app.locator('[data-testid="site-beta.test"][data-enabled="false"]').waitFor()
+      await grant('beta.test')
+      await expectCount('beta.test',0)
+      assert.deepEqual((await search('长期记忆','week')).map(c => c.url),['https://alpha.test/articles/17'])
+      assert.match(await ui('partial-week').innerText(),/beta\.test 未覆盖/)
+      await ui('site-filter').selectOption('beta.test')
+      await ui('uncovered').waitFor()
+      assert.equal(await ui('card').count(),0)
+      await ui('site-filter').selectOption('alpha.test')
+      await ui('card').waitFor()
+      assert.equal(await ui('partial-week').count(),0)
+      assert.deepEqual(site.opened,[])
+    }
   } else if (lifecycle) {
     const {checkLifecycle} = await import('./lifecycle.mjs')
     await checkLifecycle({name,context,app,popup,source,site,plan,search,empty,ui,click,expectCount,clock,grant,visit})
@@ -329,6 +363,14 @@ try {
     const damaged = name !== 'W02'
     await expectCount('alpha.test',damaged ? 2 : 1)
     if (damaged) {
+      // Prove that the site filter is applied before checking/searching a
+      // broken partition, not by hiding one card after a global query.
+      await ui('site-filter').selectOption('beta.test')
+      await ui('query').fill(plan.query)
+      await click('search')
+      await ui('card').waitFor()
+      assert.equal(await ui('card').getAttribute('data-url'),b)
+      await click('clear')
       await ui('query').fill(plan.query)
       await click('search')
       const error = app.getByRole('alert')
@@ -337,6 +379,14 @@ try {
       assert.equal(await ui('card').count(), 0)
       assert.equal(await ui('open').count(), 0)
       await capture(app,'error')
+      await ui('site-filter').selectOption('beta.test')
+      await click('search')
+      await ui('card').waitFor()
+      assert.equal(await ui('card').getAttribute('data-url'),b)
+      assert.equal(await error.count(),0)
+      await ui('site-filter').selectOption('')
+      await error.waitFor()
+      assert.equal(await ui('card').count(),0)
       if (name === 'Q12c') {
         assert.match(await error.innerText(), /重建索引无法修复原记录/)
         assert.equal(await error.getByTestId('rebuild').count(), 0)

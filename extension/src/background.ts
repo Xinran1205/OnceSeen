@@ -176,7 +176,7 @@ async function blankTab() {
 }
 
 async function open(v:View,key:string) {
-  const selected = v.state.result?.cards.find(c => c.key === key)
+  const selected = v.state.result?.cards.find(c => c.key === key || c.alternates?.some(a => a.key === key))
   if (!selected || (v.expires ?? 0) <= performance.now()) throw new Refused()
   const before = stamp
   const reply = await link.call('open',{key,view:v.key})
@@ -226,7 +226,9 @@ async function act(v:View, cmd:Command) {
     if (cmd.type === 'search') {
       const before = stamp
       const started = performance.now()
-      const reply = await link.call('search',{view,query:cmd.query,period:cmd.period})
+      if (v.popup && cmd.restrictTo !== undefined) throw new Refused()
+      const reply = await link.call('search',{view,query:cmd.query,period:cmd.period,restrictTo:cmd.restrictTo})
+      if (reply.result?.restrictTo !== cmd.restrictTo) throw new Refused()
       if (before === stamp && link.paired && views.has(v) && reply.ttlMs) {
         const deadline = v.expires = started + reply.ttlMs
         if (v.popup) {

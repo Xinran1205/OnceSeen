@@ -5,7 +5,10 @@ import json
 import re
 import sqlite3
 import unicodedata
+from bisect import insort
+from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, tzinfo
+from heapq import nlargest
 from pathlib import Path
 
 
@@ -68,6 +71,22 @@ def _fingerprint(title, body):
 
 class InvalidSource(sqlite3.DatabaseError):
     """An index rebuild cannot restore the evidence from this record."""
+
+
+@dataclass(slots=True)
+class _Source:
+    count: int = 0
+    matches: list = field(default_factory=list)
+
+    @property
+    def rank(self):
+        return self.matches[-1][0]
+
+    def add(self, rank, version, index, title_only):
+        self.count += 1
+        insort(self.matches, (rank, version, index, title_only))
+        if len(self.matches) > 3:
+            self.matches.pop(0)
 
 
 def _paragraphs(host, row):
@@ -351,12 +370,29 @@ class Memory:
             for host, table in partitions.items():
                 if self._checked.get(host) != data_version:
                     _check_index(db, host, table)
-            best = self._candidates(partitions, params, words, phrases)
+            groups = self._candidates(partitions, params, words, phrases)
+            winners = nlargest(3, groups.values(), key=lambda group: group.rank)
+            result["cards"] = [self._card(group) for group in winners]
+            result["ambiguous"] = len(winners) >= 2 and winners[0].rank[:2] == winners[1].rank[:2]
         self._checked.update(dict.fromkeys(partitions, data_version))
-        winners = sorted(best.values(), key=lambda pair: pair[0], reverse=True)
-        result["cards"] = [card for _, card in winners]
-        result["ambiguous"] = len(winners) >= 2 and winners[0][0][:2] == winners[1][0][:2]
         return result
+
+    def _card(self, group):
+        # Still in the search snapshot. Materialize only the leading versions
+        # of the three winning sources.
+        versions = []
+        for rank, version, index, title_only in reversed(group.matches):
+            _, within, at, url, event = rank
+            row = self._db.execute("SELECT title,body FROM versions WHERE id=?", (version,)).fetchone()
+            card = dict(event=event, url=url, at=at, within=within,
+                        title=row["title"], paragraphs=json.loads(row["body"]), index=index)
+            if title_only:
+                card.update(titleOnly=True, index=0)
+            versions.append(card)
+        main, *others = versions
+        if others:
+            main.update(alternates=others, matchCount=group.count)
+        return main
 
     def _candidates(self, partitions, params, words, phrases):
         start, end = params["start"], params["end"]
@@ -365,7 +401,7 @@ class Memory:
             # Repeated visits to a version share the text. Read it once, paired
             # with its best eligible observation, never the date of another version.
             rows = self._db.execute(f"""
-                SELECT v.url,v.title,v.body,v.fingerprint,e.at,e.event FROM {table}(:terms) AS f
+                SELECT v.id,v.url,v.title,v.body,v.fingerprint,e.at,e.event FROM {table}(:terms) AS f
                 JOIN versions AS v ON v.id=f.rowid
                 JOIN events AS e ON e.rowid=(
                     SELECT rowid FROM events
@@ -385,13 +421,7 @@ class Memory:
                 at, url = row["at"], row["url"]
                 within = start is None or start <= at < end
                 rank = (score, within, at, url, row["event"])
-                if url not in best or rank > best[url][0]:
-                    card = dict(event=row["event"], url=url, at=at, within=within,
-                                title=row["title"], paragraphs=paragraphs, index=index)
-                    if title_only:
-                        card.update(titleOnly=True, index=0)
-                    best[url] = (rank, card)
-                    # Retain full paragraphs only for the three leading sources.
-                    if len(best) > 3:
-                        del best[min(best, key=lambda source: best[source][0])]
+                # A later edit may bring a URL back into the top three. Keep
+                # lightweight references, not the bodies of all matching pages.
+                best.setdefault(url, _Source()).add(rank, row["id"], index, title_only)
         return best

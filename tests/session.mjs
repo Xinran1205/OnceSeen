@@ -1,5 +1,27 @@
 import assert from 'node:assert/strict'
 
+// Require a browser-enforced refusal, not just an offline network error.
+// Fixed synthetic probes only, never include queries, URLs from cards or keys.
+export async function checkPolicy(page, worker, site) {
+  async function probe(image) {
+    return new Promise(resolve => {
+      const timeout = setTimeout(() => resolve('no refusal'),2000)
+      self.addEventListener('securitypolicyviolation',e => {
+        clearTimeout(timeout)
+        resolve([e.effectiveDirective,e.disposition,e.isTrusted])
+      },{once:true})
+      const target = 'https://alpha.test/articles/900'
+      if (image) new Image().src = target
+      else void fetch(target).catch(() => {})
+    })
+  }
+  assert.deepEqual(await page.evaluate(probe,true),['img-src','enforce',true])
+  assert.deepEqual(await page.evaluate(probe,false),['connect-src','enforce',true])
+  assert.deepEqual(await worker.evaluate(probe,false),['connect-src','enforce',true])
+  assert.equal(site.blocked.length,0)
+  assert.equal(site.opened.length,0)
+}
+
 // Playwright 1.66.1 gives each target a visible-page capture. Only the CDP
 // session that requested it can release it. A second CDP session alone reports
 // success for "frozen" without Chrome actually firing a freeze event.
@@ -71,6 +93,7 @@ export async function checkSession({context,popup,app,origin,site}) {
   }
   await app.getByTestId('clear').click()
   await query()
+  await checkPolicy(app,context.serviceWorkers()[0],site)
   await app.reload()
   await app.getByText('会话已结束',{exact:false}).waitFor()
   await resume()

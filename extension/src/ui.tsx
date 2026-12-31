@@ -208,15 +208,30 @@ const periods: [Period, string][] = [
   ["auto", "按线索"], ["today", "今天"], ["week", "只看上周"], ["all", "不限时间"],
 ]
 
-function Evidence({ card, busy, period }: { card: Card, busy?: boolean, period: Answer["period"] }) {
-  const [used, setUsed] = useState(false)
-  return <article className="panel evidence" data-testid="card" data-url={card.url} data-at={card.at}>
+function Evidence({ card: source, busy, period }: { card: Card, busy?: boolean, period: Answer["period"] }) {
+  const [selected, select] = useState(0)
+  const [opened, setOpened] = useState<string[]>([])
+  const versions = [source, ...(source.alternates ?? [])]
+  const matchCount = source.matchCount ?? versions.length
+  const card = versions[selected]
+  const used = opened.includes(card.key)
+  return <article className="panel evidence" data-testid="card" data-url={source.url} data-at={card.at}>
     <div className="meta">
-      <div className="source"><Globe2 /><bdi>{card.url.replace(/^https?:\/\//, "")}</bdi></div>
+      <div className="source"><Globe2 /><bdi>{source.url.replace(/^https?:\/\//, "")}</bdi></div>
       <time dateTime={new Date(card.at).toISOString()}>{timestamp(card.at)} 前台出现</time>
     </div>
-    <h3 data-testid="title"><bdi>{card.title}</bdi></h3>
-    <blockquote data-testid="quote"><bdi>{card.quote}</bdi></blockquote>
+    {versions.length > 1 && <div className="versions" role="group" aria-label="选择当时的版本">
+      <p className="fine">同一网址有 {matchCount} 个版本符合线索
+        {matchCount > versions.length && "，仅列出前三个"}。切换可看当时的引文。</p>
+      {versions.map((v, i) => <button key={v.key} className={selected === i ? "soft" : "plain"}
+        data-testid="version" aria-pressed={selected === i} disabled={busy} onClick={() => select(i)}>
+        <span>{i+1}</span>{timestamp(v.at)}
+      </button>)}
+    </div>}
+    <div aria-live="polite" aria-atomic="true">
+      <h3 data-testid="title"><bdi>{card.title}</bdi></h3>
+      <blockquote data-testid="quote"><bdi>{card.quote}</bdi></blockquote>
+    </div>
     <div className="card-bottom">
       <span className="fine"><History />当时的记录
         {period === "prefer" && <span className={card.within ? "match" : "conflict"}>
@@ -225,7 +240,7 @@ function Evidence({ card, busy, period }: { card: Card, busy?: boolean, period: 
       </span>
       <button className="link" data-testid="open" aria-describedby="open-note" disabled={busy || used}
         onClick={() => {
-          setUsed(true)
+          setOpened([...opened, card.key])
           send({ type: "open", key: card.key })
         }}>{used ? "再次查找后可重开" : <>打开原页<ArrowUpRight /></>}</button>
     </div>
@@ -246,6 +261,7 @@ function Matches({ answer, state, available, reset }: {
   const { cards, period, start, end, ambiguous, uncovered } = answer
   const week = period === "week" || period === "prefer"
   const noRecords = available.every(site => site.count === 0)
+  const late = start == null ? [] : available.filter(site => site.since != null && site.since > start)
   if (answer.guidance && !uncovered) {
     const long = answer.guidance === "shorten"
     return <Empty kind="refine"
@@ -269,6 +285,9 @@ function Matches({ answer, state, available, reset }: {
       {period !== "all" && <button className="link" data-testid="remove-period"
         disabled={state.busy} onClick={reset}><X />去掉时间</button>}
     </div>
+    {week && !uncovered && late.length > 0 && <p className="message warning" data-testid="partial-week">
+      <CircleAlert /><span>{late.map(site => site.host).join("、")} 未覆盖完整的上周。首次授权前的访问没有补录。</span>
+    </p>}
     {(!uncovered || cards.length > 0) && <p className="result-hint" id="open-note">
       只核对了文字，未保存图片。
       {cards.length > 0 && <>打开原页会访问原网站。
@@ -284,7 +303,9 @@ function Matches({ answer, state, available, reset }: {
         noRecords ? "当前范围内还没有记录。曾见只记录首次授权后在前台新打开的文章，请重新打开受支持的文章。" :
         "试试标题中的词或文中原句。未记录的页面无法查找。"}
     /> : <>
-      {ambiguous && <p className="message"><CircleAlert />有多篇文章符合线索，你还记得是哪个站点吗？</p>}
+      {ambiguous && cards.length > 1 && <p className="message"><CircleAlert />有多篇文章符合线索，
+        {new URL(cards[0].url).host === new URL(cards[1].url).host
+          ? "你还记得标题或文中的其他词吗？" : "你还记得是哪个站点吗？"}</p>}
       {uncovered && <p className="message warning">部分时段没有可查记录，以下仅展示可用的来源。</p>}
       {cards.slice(0, 3).map(card => <Evidence key={card.key} card={card} busy={state.busy} period={period} />)}
     </>}
@@ -296,19 +317,21 @@ function Finder({ state, confirm }: { state: State, confirm?: Confirm }) {
   const input = useRef<HTMLInputElement>(null)
   const [query, setQuery] = useState("")
   const [period, setPeriod] = useState<Period>("auto")
+  const [host, setHost] = useState("")
   const [submitted, setSubmitted] = useState(false)
   const available = state.sites.filter(s => s.enabled && (!popup || s.host === state.current))
-  const enabled = available.length > 0
+  const selected = available.filter(s => !host || s.host === host)
+  const enabled = selected.length > 0
   const held = !popup && state.sites.some(needsConfirmation)
-  const ready = enabled && !busy && !state.repair && !!query.trim()
+  const ready = enabled && !busy && !!query.trim()
   const expired = ready && submitted && !state.error && state.expired
   const active = enabled && submitted && !state.error && !state.repair && !state.expired && result?.query === query.trim()
-    && (period === "auto" || period === result.period)
+    && (period === "auto" || period === result.period) && (result.restrictTo ?? "") === host
 
-  function find(next: Period) {
+  function find(next: Period, site = host) {
     if (!ready) return
     setSubmitted(true)
-    send({ type: "search", query: query.trim(), period: next })
+    send({ type: "search", query: query.trim(), period: next, restrictTo: site || undefined })
   }
 
   function selectPeriod(next: Period) {
@@ -342,6 +365,7 @@ function Finder({ state, confirm }: { state: State, confirm?: Confirm }) {
             setSubmitted(false)
             setQuery("")
             setPeriod("auto")
+            setHost("")
             input.current?.focus()
           }}><X /></button>}
           <button className="primary" data-testid="search" disabled={!ready}>
@@ -358,12 +382,26 @@ function Finder({ state, confirm }: { state: State, confirm?: Confirm }) {
               disabled={!enabled || busy} aria-pressed={period === value}
               onClick={() => selectPeriod(value)}>{label}</button>)}
         </div>
+        {!popup && available.length > 1 && <label className="site-filter">
+          <Globe2 />
+          <select data-testid="site-filter" value={host} aria-label="查找站点" disabled={busy}
+            onChange={event => {
+              const next = event.target.value
+              setHost(next)
+              if (active) find(period, next)
+            }}>
+            <option value="">全部可查站点</option>
+            {available.map(site => <option value={site.host} key={site.host}>{site.host}</option>)}
+          </select>
+        </label>}
         {!popup && <span className="fine inline"><ShieldCheck />仅在本机查找</span>}
       </div>
       <div className="columns">
         <section className="results" aria-label="查找结果" aria-busy={busy}
           data-testid="results" data-period={active ? result.period : undefined}>
           <Messages state={state} />
+          {!popup && state.error && submitted && available.length > 1 &&
+            <p className="result-hint">可以选择其他站点，再点「查找」单独查询。</p>}
           {!popup && enabled && available.length < state.sites.length && <p role="status" className="message">
             <LockKeyhole /><span>仅查找 {available.map(site => site.host).join("、")} 的记录。
               {held ? "其余站点需在「记录站点」中确认权限。" : "未授权的站点不参与查找。"}
@@ -372,7 +410,7 @@ function Finder({ state, confirm }: { state: State, confirm?: Confirm }) {
           {expired ? <div role="status" data-testid="expired" className="message warning recovery">
             <History /><p>上次查找的结果已过期。可用当前线索重新查找。</p>
             <button className="soft" data-testid="retry" onClick={() => find(period)}>重新查找</button>
-          </div> : active ? <Matches answer={result} state={state} available={available} reset={() => selectPeriod("all")} />
+          </div> : active ? <Matches answer={result} state={state} available={selected} reset={() => selectPeriod("all")} />
             : !popup && !state.error && !state.repair && !busy && (
               enabled ? <Empty title="可查找已授权站点的记录" text="用文中的一两个关键词开始查找。按线索搜索时，“上周”会优先显示上周出现的文章。" />
               : held ? <Empty title="旧记录已锁定" text="请在「记录站点」中选择继续使用旧记录或忘记本站。" />

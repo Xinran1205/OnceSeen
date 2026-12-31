@@ -1,11 +1,15 @@
 export const sites = ['alpha.test', 'beta.test']
-export type Card = {
+type Excerpt = {
   key: string
-  url: string
   title: string
   quote: string
   at: number
   within: boolean
+}
+export type Card = Excerpt & {
+  url: string
+  matchCount?: number
+  alternates?: Excerpt[]
 }
 export type Period = 'all' | 'today' | 'week'
 export type State = {
@@ -30,13 +34,14 @@ export type State = {
     end: number | null
     uncovered: boolean
     query: string
+    restrictTo?: string
   }
   landing?: 'located' | 'changed' | 'unknown'
   saved?: boolean
 }
 export type Command =
   | {type:'pair'|'launch'|'refresh'|'rebuild'}
-  | {type:'search';query:string;period:'auto'|Period}
+  | {type:'search';query:string;period:'auto'|Period;restrictTo?:string}
   | {type:'grant'|'revoke';host:string}
   | {type:'pause';paused:boolean}
   | {type:'open';key:string}

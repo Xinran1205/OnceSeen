@@ -311,16 +311,30 @@ class Service:
         if op == "search":
             session.cards.pop(view, None)
             require(allowed and m["period"] in ("auto", "all", "week", "today"))
+            if "restrictTo" in m:
+                require(scope == "*" and m["restrictTo"] in allowed)
+                allowed = [m["restrictTo"]]
             query = text(m["query"], 160)
             result = self.memory.search(hosts=allowed, query=query, period=m["period"], now=now)
+            if "restrictTo" in m:
+                result["restrictTo"] = m["restrictTo"]
             cards = {}
             public = []
-            for card in result["cards"]:
+
+            def excerpt(card):
                 key = secrets.token_hex(16)
                 cards[key] = card
                 quote = card["title"] if card.get("titleOnly") else card["paragraphs"][card["index"]]
-                public.append(dict(key=key, url=card["url"], title=card["title"], at=card["at"],
-                                   quote=quote, within=card["within"]))
+                return dict(key=key, title=card["title"], at=card["at"], quote=quote, within=card["within"])
+
+            for card in result["cards"]:
+                # Every version has its own single-use ticket. Only the primary
+                # excerpt carries the common URL across the bridge.
+                others = card.pop("alternates", [])
+                item = dict(url=card["url"], **excerpt(card))
+                if others:
+                    item.update(matchCount=card["matchCount"], alternates=[excerpt(v) for v in others])
+                public.append(item)
             session.cards[view] = time.monotonic() + _TTL, cards
             uncovered = result["period"] in ("today", "week") and all(
                 active[h]["since"] >= result["end"] for h in allowed)

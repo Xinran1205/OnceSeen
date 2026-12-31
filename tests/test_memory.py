@@ -142,6 +142,37 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual((card["event"], card["paragraphs"]), ("v1", PARTS))
         self.assertEqual([c["url"] for c in self.find("Agent")["cards"]].count(A), 1)
 
+    def test_group_only_matching_versions_after_filter_before_truncating_sources(self):
+        # An early version can fall off the first screen before a later one
+        # brings the same URL back. Neither a revisit nor a future edit is a new match.
+        self.visit("early", A, ms(21), ["记忆初稿"])
+        for i in range(4):
+            self.visit(str(i), f"https://beta.test/articles/{i}", ms(22 + i))
+        self.visit("revisit", A, ms(23), ["记忆初稿"])
+        self.visit("new", A, ms(29, 10), ["记忆新稿"])
+        self.visit("future", A, ms(30), ["记忆明日版"])
+        self.visit("other", A, ms(29, 11), ["另一话题"])
+        cards = self.find("记忆")["cards"]
+        self.assertEqual(len({c["url"] for c in cards}), 3)
+        first = cards[0]
+        self.assertEqual(first["event"], "new")
+        self.assertEqual([v["event"] for v in first["alternates"]], ["revisit"])
+        self.assertEqual(first["matchCount"], 2)
+        preferred = self.find("上周记忆", hosts=["alpha.test"])["cards"][0]
+        self.assertEqual((preferred["event"], preferred["alternates"][0]["event"]), ("revisit", "new"))
+        strict = self.find("只查上周记忆", hosts=["alpha.test"])["cards"][0]
+        self.assertEqual(strict["event"], "revisit")
+        self.assertNotIn("alternates", strict)
+        self.assertNotIn("matchCount", strict)
+        self.assertEqual(self.find('“记忆初稿” “记忆新稿”')["cards"], [])
+
+    def test_many_versions_limit_excerpts_without_hiding_more_matches(self):
+        for i in range(7):
+            self.visit(str(i), A, ms(23 + i), [f"记忆片段 {i}"])
+        card, = self.find("记忆")["cards"]
+        self.assertEqual(card["matchCount"], 7)
+        self.assertEqual([card["event"], *(v["event"] for v in card["alternates"])], ["6", "5", "4"])
+
     def test_short_words_cross_paragraph_query_and_literal_operator(self):
         self.base()
         self.assertEqual({c["url"] for c in self.find("记忆")["cards"]}, {A, B, C})

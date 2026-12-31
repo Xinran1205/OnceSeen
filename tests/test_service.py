@@ -210,6 +210,57 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.browser.send("open", view=FULL, key=key), DENIED)
         self.assertEqual(len(self.search()["cards"]), 1)
 
+    def test_selected_site_is_a_narrowing_filter_and_never_an_authority(self):
+        self.now -= 5 * DAY
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        self.now = NOW
+        self.grant(BETA, "d" * 32)
+        self.assertEqual(self.observe(2, {**OTHER, "paragraphs": PAGE["paragraphs"]}), OK)
+        old = self.search()["cards"][0]["key"]
+
+        def find(host, *, period="all", view=FULL, **args):
+            return self.browser.send("search", query="记忆", restrictTo=host, view=view, period=period, **args)
+
+        result = find(ALPHA)["result"]
+        self.assertEqual([card["url"] for card in result["cards"]], [PAGE["url"]])
+        self.assertEqual(result["restrictTo"], ALPHA)
+        self.assertEqual(self.browser.send("open", view=FULL, key=old), DENIED)
+        self.assertTrue(find(BETA, period="week")["result"]["uncovered"])
+        self.assertFalse(find(ALPHA, period="week")["result"]["uncovered"])
+        self.assertEqual(find(BETA, view=POPUP), DENIED)
+        self.assertEqual(find(BETA, proof={ALPHA: self.browser.proof[ALPHA]}), DENIED)
+        for host in ("*", "", "alpha.test.invalid", [BETA]):
+            self.assertEqual(find(host), DENIED)
+
+    def test_version_keys_are_independent_single_use_and_bound_to_scope_and_revision(self):
+        self.now -= 5 * DAY
+        self.pair()
+        self.assertEqual(self.observe(), OK)
+        self.now = NOW
+        edit = {**PAGE, "title": "改稿", "paragraphs": ["这次只谈短期记忆。"]}
+        self.assertEqual(self.observe(2, edit), OK)
+        card, = self.search()["cards"]
+        old, = card["alternates"]
+        self.assertEqual(card["matchCount"], 2)
+        self.assertEqual(set(old), {"key", "title", "at", "quote", "within"})
+        self.assertEqual((old["at"], old["title"], old["quote"]),
+                         (NOW - 5 * DAY, PAGE["title"], PAGE["paragraphs"][1]))
+        self.assertNotEqual(old["key"], card["key"])
+        for version, result in ((old, "changed"), (card, "located")):
+            key = version["key"]
+            self.assertEqual(self.browser.send("open", view=POPUP, key=key), DENIED)
+            self.assertEqual(self.browser.send("open", view=FULL, key=key)["url"], PAGE["url"])
+            self.assertEqual(self.browser.send("open", view=FULL, key=key), DENIED)
+            self.assertEqual(self.browser.send("verify", key=key, **edit)["landing"], result)
+        stale = self.search()["cards"][0]["alternates"][0]["key"]
+        self.assertEqual(self.browser.send("forget", view=FULL, start=NOW - 6 * DAY, end=NOW), OK)
+        self.assertEqual(self.browser.send("open", view=FULL, key=stale), DENIED)
+        self.assertEqual(self.browser.send("rebuild", view=FULL), OK)
+        remaining, = self.search()["cards"]
+        self.assertEqual(remaining["quote"], edit["paragraphs"][0])
+        self.assertNotIn("alternates", remaining)
+
     def test_ack_lost_then_regrant_rebuild_and_replay_old_revocation(self):
         self.pair()
         self.grant(BETA, "d" * 32)

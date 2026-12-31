@@ -22,7 +22,7 @@ from onceseen.install import temporary_registration
 
 SMOKE = ("Q00", "Q01", "Q02", "Q17", "Q17b")
 RECOVERY = ("W02", "Q12", "Q12b", "Q12c")
-CASES = (*SMOKE, "Q03", "Q04", "Q07", "Q09", "Q10", "Q11", "Q12", "Q12b", "Q12c",
+CASES = (*SMOKE, "Q02b", "Q03", "Q04", "Q07", "Q09", "Q10", "Q11", "Q12", "Q12b", "Q12c",
          "Q13a", "Q13b", "Q13c", "Q14", "Q16", "W01a", "W01b", "W01c", "W01d", "W02", "W03")
 
 

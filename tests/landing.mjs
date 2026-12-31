@@ -45,6 +45,78 @@ async function toolbar(worker, popup, source, query) {
   return popup.waitForFunction(w => w.document.querySelector('[data-testid="card"]'), view)
 }
 
+export async function checkVersions({context,popup,app,source,site,plan,search,click,ui,expectCount,capture}) {
+  const url = 'https://alpha.test/articles/17'
+  const previous = '图二把长期记忆分为三类。'
+  const revised = '改稿将长期记忆分为四类。'
+  const query = '长期记忆'
+  site.show({...plan.pages.A1, title:'给助手一段更长的过去（修订）', p2:revised})
+  await source.bringToFront()
+  await source.goto(url)
+  await expectCount('alpha.test',3)
+  assert.deepEqual(site.opened.splice(0),[url])
+  await app.bringToFront()
+  await click('pause')
+  await app.locator('[data-testid="pause"][data-paused="true"]').waitFor()
+
+  const oldAt = Date.UTC(2026,11,24,3)
+  const newAt = Date.UTC(2026,11,29,4)
+  assert.deepEqual((await search(query,'week')).map(c => [c.url,c.at,c.quote]),[[url,oldAt,previous]])
+  assert.equal(await ui('version').count(),0)
+  assert.doesNotMatch(await ui('results').innerText(),/四类|修订/)
+  assert.equal((await search('上周长期记忆'))[0].at,oldAt)
+  const preferred = ui('card').first()
+  assert.match(await preferred.innerText(),/符合上周线索/)
+  await preferred.getByTestId('version').last().click()
+  assert.match(await preferred.innerText(),/时间不在上周/)
+  assert.equal(await preferred.getByTestId('quote').innerText(),revised)
+  assert.deepEqual((await search(query)).map(c => c.url),[url,'https://beta.test/articles/42'])
+  const main = ui('card').first()
+  const select = main.getByTestId('version')
+  assert.equal(await select.count(),2)
+  const verify = async old => {
+    assert.equal(Number(await main.getAttribute('data-at')),old ? oldAt : newAt)
+    assert.equal(await main.getByTestId('quote').innerText(),old ? previous : revised)
+    assert.equal(await main.getByTestId('title').innerText(),old ?
+      '给助手一段更长的过去' : '给助手一段更长的过去（修订）')
+    assert.equal(await select.nth(old ? 1 : 0).getAttribute('aria-pressed'),'true')
+  }
+  await verify(false)
+  await select.last().click()
+  await verify(true)
+  await capture(app,'historical')
+  const open = async (action,old) => {
+    assert.deepEqual(site.opened,[], '切换版本不访问网页')
+    const [target] = await Promise.all([context.waitForEvent('page'),action()])
+    await target.waitForURL(url)
+    const status = old ? 'changed' : 'located'
+    await app.locator('[data-testid="landing"][data-status="' + status + '"]').waitFor()
+    assert.deepEqual(site.opened.splice(0),[url])
+    assert.equal(await target.locator('article p').nth(1).innerText(),revised)
+    assert.deepEqual(await target.locator('[data-onceseen-hit]').allTextContents(),old ? [] : [revised])
+    await target.close()
+  }
+  const button = main.getByTestId('open')
+  await open(() => button.click(),true)
+  await app.bringToFront()
+  await select.first().click()
+  await verify(false)
+  assert.ok(await button.isEnabled())
+  await select.last().click()
+  assert.ok(await button.isDisabled(), '切回已打开的版本不能重放')
+  await select.first().click()
+  await open(() => button.click(),false)
+
+  await search(query)
+  const card = await toolbar(context.serviceWorkers()[0],popup,source,query)
+  await card.evaluate(c => c.querySelectorAll('[data-testid="version"]')[1].click())
+  await popup.waitForFunction(c => c.dataset.at === String(Date.UTC(2026,11,24,3)),card)
+  assert.deepEqual(await card.evaluate(c => [c.querySelector('[data-testid="quote"]').innerText,
+    c.ownerDocument.querySelectorAll('[data-testid="card"]').length]),[previous,1])
+  await open(() => card.evaluate(c => c.querySelector('[data-testid="open"]').click()),true)
+  await expectCount('alpha.test',3)
+}
+
 export async function checkLandingCases({context, app, popup, source, site, plan, search, click, ui,
   clock, expectCount, origin}) {
   const [worker] = context.serviceWorkers()
