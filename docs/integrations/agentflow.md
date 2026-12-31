@@ -1,6 +1,6 @@
 # AgentFlow Cloud 接入契约
 
-**设计基线 · 仅完成源码核查。** OnceSeen 尚未构建、安装或运行平台。下文的业务绑定、消息和验收方案供首次联调使用。
+**设计基线 · 仅完成源码核查。** OnceSeen 尚未构建、安装或运行平台。[独立联调提案](../../openspec/changes/verify-recall-delivery/proposal.md)已经建立，尚未实施。下文的业务绑定、消息和验收方案供首次联调使用。
 
 ## 哪一段值得接入
 
