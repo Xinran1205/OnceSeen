@@ -258,6 +258,20 @@ try {
     }
     await clock(plan.queryAt)
     assert.deepEqual(site.opened.splice(0), plan.visits.map(v => plan.pages[v.page].url))
+    if (firstWalkthrough) {
+      const [worker] = context.serviceWorkers()
+      const searches = () => worker.evaluate(() => globalThis.labSession.searches)
+      await app.bringToFront()
+      assert.equal(await ui('query').inputValue(),plan.query)
+      assert.equal(await searches(),1)
+      assert.doesNotMatch(await ui('results').innerText(),/没有匹配|还没有记录/)
+      await ui('new-records').waitFor()
+      await capture(app,'refresh')
+      await click('retry')
+      assert.equal(await ui('quote').innerText(),plan.pages.A1.p2)
+      assert.equal(await ui('new-records').count(),0)
+      assert.equal(await searches(),2)
+    }
     if (first) {
       assertFirstDay({
         beforeCount, afterCount: await count('alpha.test'),

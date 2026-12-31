@@ -362,7 +362,10 @@ function Finder({ state, confirm }: { state: State, confirm?: Confirm }) {
   const [period, setPeriod] = useState<Period>("auto")
   const [host, setHost] = useState("")
   const [submitted, setSubmitted] = useState(false)
+  const [searchedCount, setSearchedCount] = useState(0)
   const available = state.sites.filter(s => s.enabled && (!popup || s.host === state.current))
+  const recordCount = (scope: string) => available.reduce((total, site) =>
+    scope && scope !== site.host ? total : total + (site.count ?? 0), 0)
   const selected = available.filter(s => !host || s.host === host)
   const failed = selected.filter(s => s.capture === "failed")
   const enabled = selected.length > 0
@@ -371,9 +374,13 @@ function Finder({ state, confirm }: { state: State, confirm?: Confirm }) {
   const expired = ready && submitted && !state.error && state.expired
   const active = enabled && submitted && !state.error && !state.repair && !state.expired && result?.query === query.trim()
     && (period === "auto" || period === result.period) && (result.restrictTo ?? "") === host
+  // The old answer did not search a newly saved article. Ask before resubmitting.
+  const newRecords = active && !result.cards.length && !result.guidance && !result.uncovered &&
+    recordCount(host) > searchedCount
 
   function find(next: Period, site = host) {
     if (!ready) return
+    setSearchedCount(recordCount(site))
     setSubmitted(true)
     send({ type: "search", query: query.trim(), period: next, restrictTo: site || undefined })
   }
@@ -455,8 +462,9 @@ function Finder({ state, confirm }: { state: State, confirm?: Confirm }) {
               {held ? "其余站点需在「记录站点」中确认权限。" : "未授权的站点不参与查找。"}
             </span>
           </p>}
-          {expired ? <div role="status" data-testid="expired" className="message warning recovery">
-            <History /><p>上次查找的结果已过期。可用当前线索重新查找。</p>
+          {expired || newRecords ? <div role="status" data-testid={expired ? "expired" : "new-records"} className="message warning recovery">
+            <History /><p>{expired ? "上次查找的结果已过期。可用当前线索重新查找。" :
+              "上次查找后有了新记录。用当前线索再查一次吧。"}</p>
             <button className="soft" data-testid="retry" onClick={() => find(period)}>重新查找</button>
           </div> : active ? <Matches answer={result} state={state} available={selected} reset={() => selectPeriod("all")} />
             : !popup && !state.error && !state.repair && !busy && (
