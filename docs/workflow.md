@@ -1,0 +1,58 @@
+# 从需求到可以复查的交付
+
+## 先看现场
+
+在根目录用 PowerShell 执行 `git status -sb` 和 `git rev-parse HEAD`，核对分支、改动与未跟踪目录。按[本地检查](../README.md#本地检查)准备锁定工具并看 `status`，新会话无需重新初始化。验证环境 Node 24.15.0、npm 11.12.1，最低版本未测。只在任务涉及邻仓时核对其提交与工作区。
+
+```powershell
+$env:OPENSPEC_TELEMETRY = '0'
+$env:Path = "$(Resolve-Path 'tools/quality/node_modules/.bin');$env:Path"
+openspec.cmd --version
+openspec.cmd status --change recall-visited-article
+openspec.cmd validate recall-visited-article --strict --no-interactive
+```
+
+[OpenSpec 2.5.0](https://github.com/Fission-AI/OpenSpec/releases/tag/v2.5.0) 由[锁文件](../tools/quality/package-lock.json)固定。上例按活动变更替换名称。官方七项技能保留生成状态，升级先在独立工作区比对 `openspec init --tools codex --scope project --language zh-CN --profile core --no-animation` 的结果，核对项目作用域、任务识别与归档。业务约束写在[项目配置](../openspec/config.yaml)。
+
+## 工作如何推进
+
+1. **定结果。** 对照[路线](roadmap.md)与[决定](decisions.md)。写出用户当前卡在哪一步、可用替代和一条错误实现也可能通过的例子。会改变权限、成本或数据格式的决定，查版本与证据，交代退出代价。
+2. **定范围。** `openspec/specs/` 是验收后同步的现行契约，未归档变更先看状态。一个提案一个可验收结果。场景写行为和拒绝后的副作用，设计写职责与回退，清单按依赖排序。纯编辑或工具维护无需虚构产品提案。
+3. **先写独立判据。** 获准实施后，从合成输入和预期开始。让错引、撤权后迟到或删除复活的坏例子确实失败，再接通最短用户流程。逐段验证，修复后保留原断言，并对整轮差异做回归。
+4. **独立复核。** 从用户入口跟到实际落点或持久状态。检查是否只看返回码、两路共用错误答案、漏掉未采集和超时。报告位置、影响、复现、预期与实际。不能用模拟覆盖真实边界。
+5. **交接。** 更新事实原文与图，复核[教材影响](#工程案例与独立教材)。清单只勾有证据的项。验收后按授权同步与归档，并改好活动变更链接。提交、推送、发布分别核对授权。
+
+## 检查覆盖
+
+```powershell
+$env:OPENSPEC_TELEMETRY = '0'
+npm.cmd run check --prefix tools/quality
+git diff --check
+git diff --cached --check
+git status --short -uall
+```
+
+- [检查脚本](../tools/quality/check.mjs)用 Git 清单包含新增未忽略文件，解析 YAML、Markdown 文件链接、图片、标题片段及技能名称和描述。[反例测试](../tools/quality/check.test.mjs)覆盖中文与重复标题、目录层级、大小写、坏链接、YAML 重复键和技能名错配。[样本检查](../tools/quality/fixture.test.mjs)另查事件、版本、相对时间、隐藏答案和平台示例能否互相对应。当前仅支持项目内文件及常见 Markdown 标题，不验证外部网址、原始 HTML、复杂标题渲染、图形布局、内容真伪和脱敏。仓外资料使用仓库名、相对位置或已核对的公开链接。
+- OpenSpec doctor 与严格校验检查项目关系和规格结构。材料齐全、任务已勾、行为验收、平台交付、用户实际受益分别取证。Git diff 不含未跟踪文件，需按清单另查编码、敏感信息、行尾与意外产物。检查失败修原问题，不降规则。
+- 本机主路径要用实际扩展、薄桥、安装包中的 Python 服务和 React 页面测试。先跑[本机入口反例](evaluation.md#本机入口的拒绝测试)，再查[权限、删除与恢复](privacy.md#删除怎样验收)。证明关闭独立应用服务后仍能搜，确认失去本机授权后不能搜。没有运行入口时记录未测。暂未建立远端 CI。
+- 智能效果按[深搜对照](evaluation.md#云端判断与受限补搜)验证，保持相同授权、初始候选与可用工具，报告模型是否找到更多真实原件。执行交付按[平台契约](integrations/agentflow.md)验证，固定业务函数与输入，独立复核交付和答案。分别写明使用模拟、同机真实进程还是真实远端，三者的结果不可互代。
+
+## 工程案例与独立教材
+
+每轮开发按[教学技能](../.agents/skills/onceseen-teach/SKILL.md)复核同一目标下的累计变化。先查[工程案例](../learning/README.md)能否定位新的失败或改判，再查独立教材的题设、解释、练习和答案是否仍成立。分别报告改了哪里，或检查过什么、为何不改。若仅修复了复跑命令，工程原文需要更新，读者的判断题可能仍成立。
+
+**本机预览。** 先读学习仓 `AGENTS.md` 和专题 `AUTHORING.md`。只在本轮授权范围内维护 `tech-knowledge/lessons/onceseen/`。改书稿或阅读器后，在该目录用 Node.js 24 和已安装的 Chrome 或 Edge 重建离线页。首行仅在首次准备或锁文件变化时运行。
+
+```powershell
+npm.cmd ci --prefix reader --ignore-scripts --no-audit --no-fund
+npm.cmd run build --prefix reader
+npm.cmd run check --prefix reader
+```
+
+构建入口为 `node reader/build.mjs`。检查命令核对 `index.html` 与当前书稿是否一致。打开实际文件抽查改动章节、站内检索、回读链接和折叠答案。再到学习仓根目录执行 `python -B scripts/study.py check`、`git diff --check`、`git status --short -uall`，另查新增文件与被忽略的离线页。备课不改正式课堂进度。
+
+**网站发布。** 学习仓现有 `agentflow-pages.yml` 只部署 AgentFlow 教材。OnceSeen 的本机构建不会更新在线网站。提交、推送、变更发布配置和部署各按本轮明确授权，不能沿用其他课程的授权。若获准发布，先核对部署范围及原课程保留方式，发布后再验证实际网址和版本。
+
+## 借鉴了平台的哪些做法
+
+参考 [AgentFlow-Cloud](integrations/agentflow.md#版本与可复现边界) 的 `AGENTS.md`、`HANDOFF.md` 和 `docs/workflow.md`，只保留一个路线入口和短交接。沿用 `docs/trace.md` 和 `agentflow-spec-review` 中从故障追到验收的做法，目前直接在任务引用题号，不另建覆盖矩阵。参照 `learning/README.md` 与 `agentflow-teach` 区分工程证据和教学推导。平台的发布许可、开发节奏、调度与多租户设施均不继承。

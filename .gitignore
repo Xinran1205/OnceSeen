@@ -1,0 +1,15 @@
+node_modules/
+.local/
+.env
+.env.*
+!.env.example
+*.log
+*.db
+*.sqlite*
+*.db-*
+*.dmp
+__pycache__/
+.vs/
+.venv/
+.pytest_cache/
+.ruff_cache/

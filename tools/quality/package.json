@@ -1,0 +1,17 @@
+{
+  "name": "onceseen-engineering",
+  "private": true,
+  "description": "OnceSeen documentation and specification checks only",
+  "engines": { "node": ">=22.20.0" },
+  "scripts": {
+    "openspec": "cd ../.. && openspec",
+    "status": "node status.mjs",
+    "check": "node --test check.test.mjs fixture.test.mjs && node check.mjs && cd ../.. && openspec doctor && openspec validate --all --strict --no-interactive"
+  },
+  "devDependencies": {
+    "@fission-ai/openspec": "2.5.0",
+    "github-slugger": "2.0.0",
+    "markdown-it": "15.3.0",
+    "yaml": "2.9.1"
+  }
+}
