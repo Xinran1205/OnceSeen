@@ -42,9 +42,15 @@
 1. 后台在用户操作后开新标签，限定待打开标签、固定路径和首次顶层文档。用[浏览器提供的发送者信息](https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender)核对扩展、URL、文档与标签。弹窗另验固定扩展页和当前标签所指站点，不能假定它也携带文章标签的身份。缺依据则拒绝。连接建立时的生命周期信息可能过期，敏感操作前重查。
 2. 界面经内部消息找后台，由后台复用原生桥。Chrome 允许扩展页面直接调用原生消息，集中转发是应用约束。配对秘密与后台权限不下发给网页，按[消息安全建议](https://developer.chrome.com/docs/extensions/develop/concepts/messaging#security-considerations)约束脚本。扩展包内代码属同一信任边界，不能声称能隔离已被攻陷的扩展。
 3. 测实际序列化后的 UTF-8 字节数、超长引文、并发和断帧。首屏只回必要字段，分页仍验同一次查询。超限明确拒绝，不能静默截成另一句证据。复测旧页面、后台重启和锁屏，见[界面防护](../privacy.md#本机界面防护)。
-
-**锁定信号和查询回信可能交错。** [Chrome idle](https://developer.chrome.com/docs/extensions/reference/api/idle) 的锁定通知也可能由屏保触发。仅靠事件会漏掉后台刚启动或回信先到的情形。[扩展后台](../../extension/src/background.ts)在连接、发起操作、展示结果等处再调用 `queryState`，把每次等待绑定到原连接。无法核实或收到锁定即关闭，不把解锁当作旧请求继续执行的许可。代价是多一次本机异步等待，仍不能排除最后一次检查后系统状态变化。若真实系统复验仍能回显旧内容，须先收紧入口再扩大试用。
 4. [弹窗移焦会关闭](https://developer.chrome.com/docs/extensions/develop/ui/add-popup)。点开原件的动作需在关闭前交给后台，后续按[单次回源](../architecture.md#查询和回源)核实，不能依赖弹窗继续运行。
+
+### 什么时候可以告诉用户重新打开文章
+
+**2026-12-31 核查。** [Chrome 可选权限](https://developer.chrome.com/docs/extensions/reference/api/permissions)决定能否访问站点。[动态内容脚本](https://developer.chrome.com/docs/extensions/reference/api/scripting#method-registerContentScripts)要等注册完成才会兑现 Promise。若注册尚未完成就提示用户重新打开，首篇可能错过 [document_start](https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run_time)。选用按站准备和显式重试，成本是多一个短暂状态与一次注册核对。直接重试授权可能掩盖注册失败，事后向当前文档注入脚本又会补读旧页。若频繁出现已就绪却漏采，先核实到达时间、前台资格和实际保存，再考虑改变注入方式。
+
+**锁定信号和查询回信可能交错。** [Chrome idle](https://developer.chrome.com/docs/extensions/reference/api/idle) 的锁定通知也可能由屏保触发。仅靠事件会漏掉后台刚启动或回信先到的情形。[扩展后台](../../extension/src/background.ts)在连接、取文、发包、打开、展示等处核对 `queryState`，把异步等待绑定到原连接。在权限检查或存储写入后再查一次，仍不能排除最后一次检查后系统状态变化。无法核实或收到锁定即关闭。若真实系统复验仍能回显旧内容，须先收紧入口再扩大试用。
+
+[常规包驱动](../../tests/run_standard.py)用 [WTSQuerySessionInformationW](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsquerysessioninformationw) 独立观察调用进程所在的 Windows 会话。只解析到 [SessionFlags](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ns-wtsapi32-wtsinfoex_level1_w) 的结构前缀。版本、长度或会话不符就记录未知。该对照只用于验收，不能替代 Chrome 授权，也不会主动锁定或解锁电脑。
 
 ## Windows 选型与分发
 
