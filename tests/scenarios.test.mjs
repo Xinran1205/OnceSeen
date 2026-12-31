@@ -131,5 +131,7 @@ test('内存路由只交付预置的合成导航，拒绝越界请求，不读�
   }
   assert.equal(socket({ url: () => 'wss://alpha.test/', close: () => 'closed' }), 'closed')
   assert.equal(site.blocked.length, 10)
+  assert.equal(navigate(A1.url, { frame() { throw new Error('frame not yet available') } }), 'blocked')
+  assert.equal(site.blocked.at(-1), 'missing-frame ' + A1.url)
   assert.throws(() => site.show({ ...A1, url: 'https://other.test/articles/17' }), /alpha/)
 })

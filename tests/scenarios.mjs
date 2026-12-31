@@ -77,13 +77,22 @@ export async function routeArticles(context, initial = []) {
     const request = route.request()
     const url = request.url()
     if (url.startsWith('chrome-extension://')) return route.continue()
-    if (request.method() === 'GET' && request.isNavigationRequest() && !request.serviceWorker() &&
-        request.frame().parentFrame() === null) {
-      opened.push(url)
-      if (active.has(url)) return route.fulfill({
-        status: 200, contentType: 'text/html; charset=utf-8',
-        headers: { 'cache-control': 'no-store' }, body: active.get(url)
-      })
+    if (request.method() === 'GET' && request.isNavigationRequest() && !request.serviceWorker()) {
+      // Chrome 新标签的首次请求可能早于 Playwright 取得 frame，不能猜测它属于主文档。
+      let frame
+      try {
+        frame = request.frame()
+      } catch {
+        blocked.push('missing-frame ' + url)
+        return route.abort('blockedbyclient')
+      }
+      if (frame.parentFrame() === null) {
+        opened.push(url)
+        if (active.has(url)) return route.fulfill({
+          status: 200, contentType: 'text/html; charset=utf-8',
+          headers: { 'cache-control': 'no-store' }, body: active.get(url)
+        })
+      }
     }
     blocked.push(url)
     return route.abort('blockedbyclient')
