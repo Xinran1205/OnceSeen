@@ -1,20 +1,30 @@
 // Invoked only by run_standard.py. The private pipe carries the transient pairing digits.
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { routeArticles, scenario } from './scenarios.mjs'
+import { rounds, score } from './comparison.mjs'
+import { checkPolicy } from './session.mjs'
 
 const { chromium } = createRequire(new URL('../extension/package.json', import.meta.url))('playwright')
-const [mode, extension] = process.argv.slice(2)
+const [mode, extension, flag] = process.argv.slice(2)
+const compare = flag === '--compare'
 const local = process.env.LOCALAPPDATA
 const installed = join(local,'Programs','OnceSeen-RecallLab','extension')
 assert.equal(realpathSync(local),local)
 assert.equal(resolve(local,'..'),resolve(import.meta.dirname,'../.local'))
 assert.match(local, /\\standard-[a-z0-9_-]{8}$/)
-assert.ok(extension === installed || extension === join(local,'unlocked'))
-assert.ok(['probe','seed','resume'].includes(mode) && !process.stdout.isTTY && !process.stdin.isTTY)
+if (mode === 'fulltext') {
+  assert.equal(extension,resolve(local,'../fulltext-bookmark/build/chrome-mv3-prod'))
+  const manifest = JSON.parse(readFileSync(join(extension,'manifest.json'),'utf8'))
+  assert.equal(manifest.version,'2.0.2')
+  assert.deepEqual(manifest.host_permissions.sort(),['http://*/*','https://*/*'])
+  assert.deepEqual(manifest.permissions.sort(),['alarms','bookmarks','sidePanel','storage','unlimitedStorage','webNavigation'])
+  assert.deepEqual(manifest.optional_permissions,['history'])
+} else assert.ok(extension === installed || extension === join(local,'unlocked'))
+assert.ok(['fulltext','probe','seed','resume'].includes(mode) && !process.stdout.isTTY && !process.stdin.isTTY)
 const origin = 'chrome-extension://jegcpgkdemfcjpbmigmlkikagjpmbomk/'
 const replies = createInterface({input:process.stdin})[Symbol.asyncIterator]()
 async function request(op, fields = {}) {
@@ -22,7 +32,7 @@ async function request(op, fields = {}) {
   assert.equal((await replies.next()).value,'ok')
 }
 
-const { A1, B1, C1 } = scenario('Q01').pages
+const { A1, B1, C1, A2 } = scenario('Q02').pages
 const alpha = 'alpha.test', beta = 'beta.test'
 const quote = '图二把长期记忆分为三类。'
 const phrase = '灰鹭五八'
@@ -35,8 +45,8 @@ async function browser(profile, work) {
   assert.equal(existsSync(path),mode === 'resume')
   const started = performance.now()
   const context = await chromium.launchPersistentContext(path,{
-    ...options, args:profile === 'blank' ? [] :
-      ['--disable-extensions-except=' + extension,'--load-extension=' + extension]
+    ...options, args:['--host-resolver-rules=MAP * ~NOTFOUND',
+      ...(profile === 'blank' ? [] : ['--disable-extensions-except=' + extension,'--load-extension=' + extension])]
   })
   context.setDefaultTimeout(12_000)
   let errors = 0
@@ -86,48 +96,45 @@ async function refuseOther({page}) {
 
 // Read only the visible history UI of this fresh, offline test profile. No
 // history permission, database export, product hook or artificial visit dates.
-async function compareHistory(context, find) {
+async function compareHistory(context, find, phase) {
   const history = await context.newPage()
   const all = [url,copy,beforeGrant].sort()
   const links = history.locator('history-item a:visible')
-  const shown = () => links.evaluateAll(items => items.map(item => item.href).sort())
+  const shown = () => links.evaluateAll(items => items.map(item => item.href))
   // The browser can also list the extension's own fixed entry pages.
   // Reject unexpected URLs (including any query or fragment) without logging them.
   const entries = ['opening.html','recall.html','popup.html'].map(path => origin + path)
   const rows = []
-  const cases = [
-    ['title','给助手一段更长的过去',[url,copy]],
-    ['body',phrase,[copy]],
-    ['prior','工作记忆的容量',[beforeGrant]],
-    ['absent','量子传感器',[]],
-  ]
   try {
-    for (const [i,[id,clue,expected]] of cases.entries()) {
+    for (const [i,[id,clue,expected,host]] of rounds[phase].entries()) {
       const row = {id}
-      const score = (found,ms) => ({ms,count:found.length,
-        correct:found.length === expected.length && found.every((u,i) => u === expected[i])})
       const native = async () => {
         await history.bringToFront()
         await history.goto('chrome://history/')
         await links.nth(2).waitFor()
         const initial = await shown()
         assert.ok(initial.every(u => entries.includes(u) || all.includes(u)), '出现意外的历史地址')
-        assert.deepEqual(initial.filter(u => !entries.includes(u)),all,'必须先核对三条合成历史')
+        const visits = initial.filter(u => !entries.includes(u))
+        assert.deepEqual(phase === 'initial' ? visits.sort() : [...new Set(visits)].sort(),all,
+          '必须先核对三个合成地址')
         const input = history.getByRole('searchbox')
         const started = performance.now()
-        await input.fill(clue)
+        const terms = host ? host + ' ' + clue : clue
+        await input.fill(terms)
         await input.press('Enter')
-        const heading = history.getByRole('heading',{level:2}).filter({hasText:clue})
+        const heading = history.getByRole('heading',{level:2}).filter({hasText:terms})
         await heading.or(history.getByText('找不到任何结果',{exact:true})).filter({visible:true}).waitFor()
         const found = await shown()
         assert.ok(found.every(u => all.includes(u)))
         if (await heading.count()) assert.ok(found.length)
         else assert.equal(found.length,0)
-        row.history = score(found, Math.round(performance.now()-started))
+        row.history = score([...new Set(found)], Math.round(performance.now()-started), expected)
       }
       const local = async () => {
-        const {urls,ms} = await find(clue,id === 'prior' ? [] : expected,true)
-        row.local = score(urls,ms)
+        const {urls,ms} = await find(clue,undefined,host)
+        row.local = score(urls,ms,expected)
+        if (id === 'prior') assert.deepEqual(urls,[], '不能补录或拿其他页代替授权前的访问')
+        else assert.ok(row.local.correct, '本机找回集合有变化')
       }
       // Alternate the first tool, keep both observations before any click.
       for (const run of i % 2 ? [local,native] : [native,local]) await run()
@@ -189,7 +196,7 @@ async function exercise({context,site,page,worker,started}) {
     assert.equal(await permission(),!seed)
     await click('grant-' + host)
     if (seed) await request('allow',{host,pid})
-    await count(host,seed || host === beta ? 0 : 1)
+    await count(host,seed || host === beta ? 0 : compare ? 3 : 1)
     assert.ok(await permission())
   }
   const visits = new Map()
@@ -214,27 +221,46 @@ async function exercise({context,site,page,worker,started}) {
     await click('recall')
   }
   await app.locator('[data-testid="pause"][data-paused="true"]').waitFor()
+  if (seed) await checkPolicy(app,worker,site)
   const queries = []
-  async function find(word,expected,comparison=false) {
+  async function find(word,expected,host) {
     await app.bringToFront()
     if (await ui('query').inputValue()) await click('clear')
     await click('period-all')
     const start = performance.now()
+    if (host) await ui('site-filter').selectOption(host)
     await ui('query').fill(word)
     const t = performance.now()
     await click('search')
     await app.locator('[data-testid="results"][data-period="all"]').waitFor()
-    if (!comparison) queries.push(Math.round(performance.now()-t))
-    const urls = await ui('card').evaluateAll(items => items.map(c => c.dataset.url).sort())
-    assert.deepEqual(urls,expected)
-    if (!expected.length) await ui('no-match').waitFor()
+    if (expected) queries.push(Math.round(performance.now()-t))
+    const urls = await ui('card').evaluateAll(items => items.map(c => c.dataset.url))
+    if (expected) assert.deepEqual([...urls].sort(),expected)
+    if (!urls.length) await ui('no-match').waitFor()
     assert.deepEqual(site.opened,[])
     return {urls,ms:Math.round(performance.now()-start)}
   }
-  const comparison = seed ? await compareHistory(context,find) : undefined
+  const comparison = seed ? {initial:await compareHistory(context,find,'initial')} : undefined
+  async function compareAfterVisit(phase,article,n) {
+    await app.bringToFront()
+    await click('pause')
+    await app.locator('[data-paused="false"]').waitFor()
+    site.show(article)
+    const visit = await context.newPage()
+    await visit.goto(article.url)
+    await count(alpha,n)
+    await visit.close()
+    assert.deepEqual(site.opened.splice(0),[article.url])
+    await app.bringToFront()
+    await click('pause')
+    await app.locator('[data-paused="true"]').waitFor()
+    comparison[phase] = await compareHistory(context,find,phase)
+  }
   await find(phrase, seed ? ['https://beta.test/articles/42'] : [])
   const originals = seed ? [url,'https://beta.test/articles/42'] : [url]
   if (seed) await browser('second',refuseOther)
+  // Finish the shared round before opening any result can refresh its timestamp.
+  if (seed && compare) await compareAfterVisit('shared',C1,2)
   await find('长期记忆',originals)
   for (const card of await ui('card').all()) {
     assert.equal(await card.getByTestId('quote').innerText(),quote)
@@ -255,13 +281,25 @@ async function exercise({context,site,page,worker,started}) {
     assert.ok(await hit.isVisible() && await hit.getAttribute('data-onceseen-hit') !== null)
     assert.equal(await target.locator('[data-onceseen-hit]').count(),1)
     assert.deepEqual(site.opened.splice(0),[url])
-    await count(alpha,1)
+    await count(alpha,compare ? 2 : 1)
+    if (compare) {
+      await target.close()
+      await compareAfterVisit('edited',A2,3)
+    }
   }
   await request('verified',{readyMs,queries,comparison})
 }
 
 try {
-  if (mode === 'probe') {
+  if (mode === 'fulltext') {
+    const {checkFulltext} = await import('./fulltext.mjs')
+    await browser('fulltext',async args => {
+      await args.page.waitForTimeout(1000)
+      await request('fulltext_blank',await processes(args.context))
+      const scores = await checkFulltext(args,[C1,A1,{...B1,p3:phrase},C1,A2])
+      await request('scores',{scores})
+    })
+  } else if (mode === 'probe') {
     await browser('blank',probe)
     await browser('probe',probe)
   } else await browser('profile',exercise)

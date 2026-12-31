@@ -6,6 +6,7 @@ import sqlite3
 from statistics import median
 import sys
 from time import perf_counter_ns
+import tracemalloc
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "native"))
 
@@ -55,9 +56,47 @@ def measure(paragraph):
         memory.close()
 
 
+def measure_versions(paragraph):
+    """One broad clue. Count matching versions without retaining every body."""
+    host = "alpha.test"
+    memory = Memory(":memory:")
+
+    def search():
+        result = memory.search(hosts=[host], query="记忆", period="all", now=5)
+        cards = result["cards"]
+        if len({c["url"] for c in cards}) != 3 or len(cards) != 3:
+            raise AssertionError("expected three distinct sources")
+        for card in cards:
+            versions = [card, *card["alternates"]]
+            if card["matchCount"] != 4 or [v["at"] for v in versions] != [4, 3, 2]:
+                raise AssertionError("wrong version count or ranking")
+
+    try:
+        for i in range(1000):
+            for version in range(1, 5):
+                memory.remember(event=f"{i}-{version}", url=f"https://{host}/articles/{i}", at=version,
+                                title="记忆", paragraphs=[paragraph[:-1] + str(version)])
+        search()  # Warm the index checks. Do not time tracing overhead.
+        times = []
+        for _ in range(5):
+            start = perf_counter_ns()
+            search()
+            times.append((perf_counter_ns() - start) / 1_000_000)
+        tracemalloc.start()
+        try:
+            search()
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        return {"median_ms": round(median(times), 3), "python_peak_bytes": peak}
+    finally:
+        memory.close()
+
+
 if __name__ == "__main__":
     # Same number of characters. Vary the number of distinct terms in each article.
     repeated = "图二把长期记忆分为三类。" * 80
     varied = "".join(chr(0x4e00 + i) for i in range(len(repeated)))
     print(json.dumps(dict(sqlite=sqlite3.sqlite_version, chars=len(repeated),
-                          repeated_ms=measure(repeated), varied_ms=measure(varied))))
+                          repeated_ms=measure(repeated), varied_ms=measure(varied),
+                          broad=measure_versions(repeated))))
