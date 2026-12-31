@@ -33,7 +33,7 @@
 | **显式状态机与短期内存** | Runtime 管任务、待答工具请求、截止和决策预算。原始地址、授权代次、临时键到原件的映射和外发计数由端侧掌握。完成、取消或超时后清掉正文。按[逐轮协议](../architecture.md#主动深搜的逐轮协议)保留无内容的防重放标记至短期许可失效，重启拒绝旧许可并放弃未完成的深搜。 | 首选单进程验证。[多个服务进程通常不共享内存](https://fastapi.tiangolo.com/deployment/concepts/)。若确需跨进程接续，再比较短期共享状态与持久工作流，先验证隔离和清理 |
 | LangGraph | [检查点](https://docs.langchain.com/oss/python/langgraph/persistence)保存线程状态，Store 可跨线程。引入序列化、存储升级、清理与恢复的责任。[中断恢复](https://docs.langchain.com/oss/python/langgraph/interrupts)会重入节点，[重试源码](https://github.com/langchain-ai/langgraph/blob/main/libs/langgraph/langgraph/pregel/_retry.py)也说明节点从头运行 | 需要图分支、长暂停时独立试验。把外部提交移出可重放片段或先对账。验证跨版本恢复、清理所有检查点、旧会话不能恢复权限 |
 | Temporal 等持久工作流 | [确定性重放约束](https://docs.temporal.io/workflow-definition)要求隔离外部调用。需要工作流服务、历史、Worker、部署与数据清理 | 出现多故障域、长时间耐久协调需求再评估。不能让两个执行系统同时决定同一工作是否重做 |
-| AgentFlow Cloud 隔离试验 | [同机对照](../integrations/delivery.md)用合成候选验证了收据与业务拒收，增加了进程、持久副本和对账成本。未测模型 | 仅在已有后台评测批次遇到交付困难时，按[路线](../roadmap.md#怎样比较执行路径)评估。Worker 不持有会话、不等待用户、不回调设备 |
+| AgentFlow Cloud 隔离试验 | [同机对照](../integrations/delivery.md)用合成候选验证了收据与业务拒收，增加了进程、持久副本和对账成本。未测模型 | 缺少既有批次的交付损失证据，[后台对照](../roadmap.md#怎样比较执行路径)未启动。Worker 不持有会话、不等待用户、不回调设备 |
 
 ## 第一组成本上限
 

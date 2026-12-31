@@ -2,22 +2,22 @@
 
 ## 当前设计基线
 
-按问题找到维护原文。修订时先改对应原文，其他入口只留必要摘要与链接。
+按问题查停更前的证据与限制。项目状态见[停更决定](decisions.md#adr-006-停止主动开发)。
 
 | 要判断什么 | 从这里查 |
 | --- | --- |
 | 怎样跑演示、构建、测试和卸载 | [Windows 开发与试验](development.md) |
-| 谁需要、能找什么、何时停止 | [用户流程](product.md) · [开发顺序](roadmap.md) |
+| 谁需要、能找什么、何时停止 | [用户流程](product.md) · [历史路线](roadmap.md) |
 | 哪些已确认，为什么这样选 | [决策与改判条件](decisions.md) |
-| 本机组件和云端 Agent 各管什么 | [部署与查询](architecture.md) · [逐轮协议和预算](architecture.md#主动深搜的逐轮协议) |
+| 本机实现与未实施的深搜怎样分工 | [部署与查询](architecture.md) · [逐轮协议和预算](architecture.md#主动深搜的逐轮协议) |
 | 撤权、断桥和删除有何区别 | [授权与副本生命周期](privacy.md) |
 | 怎样证明找对，何时拒收 | [评测和计分](evaluation.md) · [合成底稿](evaluation/fixture.yaml) |
-| 平台实际能力、安装与恢复 | [AgentFlow 契约与复跑](integrations/agentflow.md) · [首轮双路实测](integrations/delivery.md) · [后台联调条件](roadmap.md#怎样比较执行路径) · [批次判分](evaluation.md#后台批次怎样验收) |
-| 最近完成什么，怎样继续 | [短交接](../HANDOFF.md) · [协作约定](../AGENTS.md) · [工作流](workflow.md) |
+| 平台实际能力、安装与恢复 | [AgentFlow 契约与复跑](integrations/agentflow.md) · [首轮双路实测](integrations/delivery.md) · [未开展的对照](roadmap.md#怎样比较执行路径) · [批次判分](evaluation.md#后台批次怎样验收) |
+| 最后验证到哪里 | [短交接](../HANDOFF.md) · [协作约定](../AGENTS.md) · [工作流](workflow.md) |
 
-**本机找回分开验收。** [继续查找与辨认原段](../openspec/changes/extend-recall-evidence/tasks.md)见[桌面演示](development.md#从第四篇找回原句)、[排序取舍](research/retrieval.md#同分先看正文能否减少翻页)与[开发顺序](roadmap.md#下一轮怎样交付)。已有本机能力与现场验收沿用原变更。[提案](../openspec/changes/recall-visited-article/proposal.md)定范围，[场景](../openspec/changes/recall-visited-article/specs/article-recall/spec.md)定可见行为，[设计](../openspec/changes/recall-visited-article/design.md)说明实现边界，[任务](../openspec/changes/recall-visited-article/tasks.md)记录每步交付。
+**本机找回分开验收。** [继续查找与辨认原段](../openspec/changes/extend-recall-evidence/tasks.md)见[桌面演示](development.md#从第四篇找回原句)、[排序取舍](research/retrieval.md#同分先看正文能否减少翻页)与[未解决的反例](roadmap.md#下一轮怎样交付)。已有本机能力与现场验收沿用原变更。[提案](../openspec/changes/recall-visited-article/proposal.md)定范围，[场景](../openspec/changes/recall-visited-article/specs/article-recall/spec.md)定可见行为，[设计](../openspec/changes/recall-visited-article/design.md)说明实现边界，[任务](../openspec/changes/recall-visited-article/tasks.md)记录每步交付。
 
-[首轮联调提案](../openspec/changes/verify-recall-delivery/proposal.md)中的“尚未实施”记录提案时点。当前范围查[清单](../openspec/changes/verify-recall-delivery/tasks.md)，成功、提前中止和未测项见上表首轮实测。
+[首轮联调提案](../openspec/changes/verify-recall-delivery/proposal.md)中的“尚未实施”记录提案时点。实际范围查[清单](../openspec/changes/verify-recall-delivery/tasks.md)，成功、提前中止和未测项见上表首轮实测。
 
 ## 研究依据
 

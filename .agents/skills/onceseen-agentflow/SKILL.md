@@ -1,11 +1,11 @@
 ---
 name: onceseen-agentflow
-description: 设计、复核或在获准后验证 OnceSeen 与 AgentFlow Cloud 的 SDK、Worker、任务恢复和 Direct 对照。
+description: 按明确要求复核 OnceSeen 与 AgentFlow Cloud 的历史交付、恢复和 Direct 对照。
 ---
 
 # 按阶段核对执行与业务结果
 
-从[路线](../../../docs/roadmap.md)核对试验范围。普通找回和[主动深搜](../../../docs/architecture.md#主动深搜的逐轮协议)独立运行，不从用户查询派发平台任务。
+按[停更决定](../../../docs/decisions.md#adr-006-停止主动开发)核对范围。普通查询留在本机，主动深搜未实现。以下只保留首轮的核对与复跑方法。
 
 ## 首轮交付与恢复
 
@@ -16,6 +16,4 @@ description: 设计、复核或在获准后验证 OnceSeen 与 AgentFlow Cloud �
 
 ## 后续批次
 
-1. 按[应用步骤 5](../../../docs/roadmap.md#怎样比较执行路径)先只读核对已有脱敏合成原件。不发请求，不为举证补跑，不调用 `resume`。缺实际损失、原生 Agent 稳定净收益或独立判据时停在复核。
-2. 现成工具仍无法解决且另获授权后，对照原生、轻量和平台路径。按[批次判据](../../../docs/evaluation.md#后台批次怎样验收)核对原结果、授权、重复调用与判分差异。不能保留原能力或超出预算就停。
-3. 将单批交付与[持续采用](../../../docs/roadmap.md#何时继续用平台)分开报告，写明未决项、清理状态与保留原路径的方式。
+[后续对照](../../../docs/roadmap.md#怎样比较执行路径)未开展，不创建批次。
