@@ -75,7 +75,7 @@ def shell(program, **values):
     return result.stdout
 
 
-def verify_profile(command):
+def browser_paths(command):
     parse = ctypes.windll.shell32.CommandLineToArgvW
     parse.restype = ctypes.POINTER(wintypes.LPWSTR)
     count = ctypes.c_int()
@@ -90,10 +90,16 @@ def verify_profile(command):
         raise SystemExit("a headless Playwright browser is required")
     (profile,) = [Path(a.split("=", 1)[1]) for a in args if a.startswith("--user-data-dir=")]
     (extension,) = [Path(a.split("=", 1)[1]) for a in args if a.startswith("--load-extension=")]
+    if (profile.resolve(strict=True) != profile or extension.resolve(strict=True) != extension):
+        raise SystemExit("expected an isolated Chrome installation")
+    return profile, extension
+
+
+def verify_profile(command):
+    profile, extension = browser_paths(command)
     run = profile.parent
     if (run.parent != LAB or not re.fullmatch(r"ended-[a-z0-9_-]{8}", run.name)
-            or profile != run / "profile" or extension != run / "extension"
-            or profile.resolve(strict=True) != profile or extension.resolve(strict=True) != extension):
+            or profile != run / "profile" or extension != run / "extension"):
         raise SystemExit("not the isolated OnceSeen trial")
 
 
@@ -118,17 +124,22 @@ def windows(pid, threads):
     return ",".join(handles)
 
 
+def choose_permission(pid, host, decision, verify=verify_profile):
+    if host not in ("alpha.test", "beta.test") or decision not in ("allow", "deny"):
+        raise ValueError("not a synthetic permission")
+    process = json.loads(shell(INSPECT, TEST_BROWSER_PID=str(pid)))
+    verify(process["args"])
+    shell(INVOKE, TEST_BROWSER_PID=str(pid), TEST_STARTED=process["started"],
+          TEST_HWND=windows(pid, process["threads"]), TEST_HOST=host, TEST_DECISION=decision)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("pid", type=int)
     parser.add_argument("host", choices=("alpha.test", "beta.test"))
     parser.add_argument("decision", choices=("allow", "deny"))
     args = parser.parse_args()
-    process = json.loads(shell(INSPECT, TEST_BROWSER_PID=str(args.pid)))
-    verify_profile(process["args"])
-    shell(INVOKE, TEST_BROWSER_PID=str(args.pid), TEST_STARTED=process["started"],
-          TEST_HWND=windows(args.pid, process["threads"]), TEST_HOST=args.host,
-          TEST_DECISION=args.decision)
+    choose_permission(args.pid, args.host, args.decision)
 
 
 if __name__ == "__main__":

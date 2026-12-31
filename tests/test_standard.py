@@ -89,30 +89,70 @@ def _reply(desktop, pid, code, approve):
     raise TimeoutError("no pairing prompt on the test desktop")
 
 
+def service_pid(home):
+    name = transport._endpoint(home)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        probe = transport._open(name)
+        if probe is not None:
+            with closing(probe):
+                return win32pipe.GetNamedPipeServerProcessId(probe)
+        time.sleep(0.02)
+    raise TimeoutError("test service unavailable")
+
+
+def wait_idle_exit(process):
+    if win32event.WaitForSingleObject(process, 12_000) != win32event.WAIT_OBJECT_0:
+        win32api.TerminateProcess(process, 1)
+        win32event.WaitForSingleObject(process, 3000)
+        raise TimeoutError("isolated service did not exit after idle period")
+    if win32process.GetExitCodeProcess(process) != 0:
+        raise AssertionError("non-zero service exit code")
+
+
+@contextmanager
+def pairing_desktop(exe, home, env):
+    """Keep the real native confirmation off the input desktop, including on failure."""
+    name = "OnceSeenTest" + secrets.token_hex(16)
+    rights = (con.DESKTOP_CREATEWINDOW | con.DESKTOP_ENUMERATE
+              | con.DESKTOP_READOBJECTS | con.DESKTOP_WRITEOBJECTS)
+    desktop = win32service.CreateDesktop(name, 0, rights, None)
+    try:
+        info = win32process.STARTUPINFO()
+        info.lpDesktop = name
+        command = subprocess.list2cmdline([str(exe), "--serve"])
+        process, thread, pid, _ = win32process.CreateProcess(
+            str(exe), command, None, None, False, subprocess.CREATE_NO_WINDOW,
+            env, str(exe.parent), info)
+        with closing(process), closing(thread), ThreadPoolExecutor(1) as ui:
+            try:
+                if service_pid(home) != pid:
+                    raise AssertionError("unexpected service")
+                ui.submit(desktop.SetThreadDesktop).result(timeout=3)
+                if ui.submit(lambda: _desktop_name(win32api.GetCurrentThreadId())).result(timeout=3) != name:
+                    raise AssertionError("unexpected desktop")
+
+                def reply(code, approve):
+                    if service_pid(home) != pid:
+                        raise AssertionError("service changed")
+                    ui.submit(_reply, desktop, pid, code, approve).result(timeout=8)
+
+                yield reply
+                wait_idle_exit(process)
+            finally:
+                if win32event.WaitForSingleObject(process, 0) != win32event.WAIT_OBJECT_0:
+                    win32api.TerminateProcess(process, 1)
+                    win32event.WaitForSingleObject(process, 3000)
+    finally:
+        desktop.CloseDesktop()
+
+
 if os.getenv("ONCESEEN_STANDARD_TESTS") == "1":
     class StandardHostTests(FrozenHost):
         def setUp(self):
             self.assertEqual((REGULAR / ".onceseen-build").read_text("ascii").strip(), "installable")
             self.copy_host(REGULAR, lab=False)
             self.home = self.local / "OnceSeen-RecallLab" / "data"
-
-        def service_pid(self):
-            name = transport._endpoint(self.home)
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                probe = transport._open(name)
-                if probe is not None:
-                    with closing(probe):
-                        return win32pipe.GetNamedPipeServerProcessId(probe)
-                time.sleep(0.02)
-            self.fail("test service unavailable")
-
-        def wait_idle_exit(self, process):
-            if win32event.WaitForSingleObject(process, 12_000) != win32event.WAIT_OBJECT_0:
-                win32api.TerminateProcess(process, 1)
-                win32event.WaitForSingleObject(process, 3000)
-                self.fail("isolated service did not exit after idle period")
-            self.assertEqual(win32process.GetExitCodeProcess(process), 0)
 
         def test_on_demand_cold_start_and_rejection(self):
             started = time.perf_counter()
@@ -122,9 +162,9 @@ if os.getenv("ONCESEEN_STANDARD_TESTS") == "1":
                 self.assertTrue((self.home / "access.db").is_file())
                 rights = con.SYNCHRONIZE | con.PROCESS_QUERY_INFORMATION | con.PROCESS_VM_READ
                 server = self.enterContext(closing(win32api.OpenProcess(
-                    rights | con.PROCESS_TERMINATE, False, self.service_pid())))
+                    rights | con.PROCESS_TERMINATE, False, service_pid(self.home))))
                 self.assertEqual(Path(win32process.GetModuleFileNameEx(server, 0)), self.exe)
-                self.addCleanup(self.wait_idle_exit, server)
+                self.addCleanup(wait_idle_exit, server)
                 with closing(win32api.OpenProcess(rights, False, port.process.pid)) as bridge:
                     print(json.dumps({
                         "cold_hello_ms": round(elapsed * 1000),
@@ -136,45 +176,19 @@ if os.getenv("ONCESEEN_STANDARD_TESTS") == "1":
 
         @contextmanager
         def isolated_service(self):
-            name = "OnceSeenTest" + secrets.token_hex(16)
-            rights = (con.DESKTOP_CREATEWINDOW | con.DESKTOP_ENUMERATE
-                      | con.DESKTOP_READOBJECTS | con.DESKTOP_WRITEOBJECTS)
-            desktop = win32service.CreateDesktop(name, 0, rights, None)
-            self.addCleanup(desktop.CloseDesktop)
-            info = win32process.STARTUPINFO()
-            info.lpDesktop = name
-            command = subprocess.list2cmdline([str(self.exe), "--serve"])
-            # No inherited desktop handles. STARTUPINFO selects the desktop
-            # before the app starts, and enumeration below is scoped to it.
-            process, thread, pid, _ = win32process.CreateProcess(
-                str(self.exe), command, None, None, False, subprocess.CREATE_NO_WINDOW,
-                self.options["env"], str(self.exe.parent), info)
-            with closing(process), closing(thread), ThreadPoolExecutor(1) as ui:
-                try:
-                    self.assertEqual(self.service_pid(), pid)
-                    # Bind only the worker thread. This never calls SwitchDesktop.
-                    ui.submit(desktop.SetThreadDesktop).result(timeout=3)
-                    self.assertEqual(ui.submit(lambda: _desktop_name(
-                        win32api.GetCurrentThreadId())).result(timeout=3), name)
+            with pairing_desktop(self.exe, self.home, self.options["env"]) as reply:
+                def answer(port, approve):
+                    code = port.send("begin")["pairCode"]
+                    self.assertRegex(code, r"^[0-9]{6}$")
+                    reply(code, approve)
+                    for _ in range(100):
+                        result = port.send("confirm")
+                        if "pairCode" not in result:
+                            return result
+                        time.sleep(0.01)
+                    self.fail("pairing reply not received")
 
-                    def answer(port, approve):
-                        self.assertEqual(self.service_pid(), pid)
-                        code = port.send("begin")["pairCode"]
-                        self.assertRegex(code, r"^[0-9]{6}$")
-                        ui.submit(_reply, desktop, pid, code, approve).result(timeout=8)
-                        for _ in range(100):
-                            result = port.send("confirm")
-                            if "pairCode" not in result:
-                                return result
-                            time.sleep(0.01)
-                        self.fail("pairing reply not received")
-
-                    yield answer
-                    self.wait_idle_exit(process)
-                finally:
-                    if win32event.WaitForSingleObject(process, 0) != win32event.WAIT_OBJECT_0:
-                        win32api.TerminateProcess(process, 1)
-                        win32event.WaitForSingleObject(process, 3000)
+                yield answer
 
         def test_native_code_decline_approve_disconnect_and_clear(self):
             with self.isolated_service() as answer:

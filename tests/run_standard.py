@@ -1,0 +1,190 @@
+"""Opt-in regular bundle cycle. No system menu, real profile, personal store or test host.
+
+Chrome and Chromium host keys are temporarily registered in the current user hive.
+Run alone. The installed program and disposable browser profiles live under a fresh
+.local directory. Only the launcher's child processes receive its LOCALAPPDATA.
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, ExitStack
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+from uuid import uuid4
+
+import win32api
+import win32con
+import win32process
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "native"))
+
+from onceseen import install
+from permission_prompt import browser_paths, choose_permission
+from run_browser import wait_for_shutdown
+from test_standard import REGULAR, pairing_desktop
+from standard_maintenance import drive_installed_maintenance
+
+
+def chrome_memory(pids):
+    total = 0
+    for pid in set(pids):
+        rights = win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ
+        with closing(win32api.OpenProcess(rights, False, pid)) as process:
+            if Path(win32process.GetModuleFileNameEx(process, 0)).name.lower() != "chrome.exe":
+                raise RuntimeError("unexpected browser process")
+            total += win32process.GetProcessMemoryInfo(process)["PagefileUsage"]
+    return {"processes": len(set(pids)), "pagefile_usage_bytes": total}
+
+
+def browser(mode, local, extension, summary):
+    target = local / "Programs" / install.PRODUCT
+    home = local / install.PRODUCT / "data"
+    env = {**os.environ, "LOCALAPPDATA": str(local)}
+    env.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(Path(os.environ["LOCALAPPDATA"]) / "ms-playwright"))
+    for key in ("PYTHONPATH", "PYTHONHOME"):
+        env.pop(key, None)
+
+    def verify(command):
+        if browser_paths(command) != (local / "profile", extension):
+            raise RuntimeError("not this run's headless Chrome")
+
+    # The only request channel is the driver's private child pipe. Never print
+    # a raw line or pass a pairing code in process arguments, files or logs.
+    actions = {
+        "probe": ["blank", "extension", "idle"],
+        "seed": ["prepare", "decline", "approve", "allow", "allow", "verified"],
+        "resume": ["verified"],
+    }[mode]
+    command = ["node", "tests/standard.mjs", mode, str(extension)]
+    with ExitStack() as stack, ThreadPoolExecutor(1) as reader, subprocess.Popen(
+        command, cwd=ROOT, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+    ) as child:
+        try:
+            for op in actions:
+                line = reader.submit(child.stdout.readline).result(timeout=45)
+                if not line:
+                    raise RuntimeError(f"{mode}: driver ended before {op}")
+                message = json.loads(line)
+                if message["op"] != op:
+                    raise RuntimeError("unexpected driver step")
+                if op in ("blank", "extension"):
+                    summary[op] = chrome_memory(message["pids"])
+                elif op == "idle":
+                    summary[op] = message["state"]
+                elif op == "prepare":
+                    reply = stack.enter_context(pairing_desktop(target / install.EXE, home, env))
+                elif op in ("decline", "approve"):
+                    if not re.fullmatch("[0-9]{6}", message["code"]):
+                        raise RuntimeError("unexpected pairing code")
+                    reply(message["code"], op == "approve")
+                elif op == "allow":
+                    choose_permission(message["pid"], message["host"], "allow", verify)
+                elif op == "verified":
+                    summary[mode + "_queries_ms"] = message["queries"]
+                    if mode == "seed":
+                        summary["synthetic_history"] = message["comparison"]
+                    if mode == "resume":
+                        summary["restart_to_launch_button_ms"] = message["readyMs"]
+                child.stdin.write("ok\n")
+                child.stdin.flush()
+            if child.wait(timeout=20) != 0:
+                raise RuntimeError(f"{mode}: failed to finish")
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def run(local, simulate):
+    target = local / "Programs" / install.PRODUCT
+    menu = local / "Menu" / install.PRODUCT
+    home = local / install.PRODUCT / "data"
+
+    def has_marker():
+        return any("灰鹭五八".encode() in p.read_bytes() for p in install._files(home))
+
+    menu.parent.mkdir()
+    summary = {"run": uuid4().hex}
+    start = time.perf_counter()
+    install._install(REGULAR, target, menu)
+    try:
+        summary["install_ms"] = round((time.perf_counter() - start) * 1000)
+        installed = target / "extension"
+        browser("probe", local, installed, summary)
+        if home.exists():
+            raise AssertionError("unexpected host activation before pairing")
+        extension = installed
+        if summary["idle"] == "locked":
+            if not simulate:
+                raise SystemExit("Chrome reports locked. Verified lock only. "
+                                 "Pass --simulate-unlocked for a separate lab copy.")
+            # Keep both the real installed package and permissions unchanged.
+            extension = local / "unlocked"
+            shutil.copytree(installed, extension)
+            worker = extension / "background.js"
+            idle = ("chrome.idle.queryState=async ()=>'active';\n"
+                    "chrome.idle.onStateChanged.addListener=()=>{};\n")
+            worker.write_bytes(idle.encode() + worker.read_bytes())
+        summary["simulated_idle"] = extension != installed
+        browser("seed", local, extension, summary)
+        if not (home / "articles.db").is_file():
+            raise AssertionError("missing isolated browser records")
+        wait_for_shutdown(home)
+        if not has_marker():
+            raise AssertionError("missing positive control in isolated store")
+        drive_installed_maintenance(target, menu, local)
+        wait_for_shutdown(home)
+        if has_marker():
+            raise AssertionError("beta marker remains after maintenance")
+        browser("resume", local, extension, summary)
+        wait_for_shutdown(home)
+        files = {p: install._digest(p) for p in install._files(home)}
+        if has_marker():
+            raise AssertionError("beta marker remains after removal and rebuild")
+    finally:
+        # On failure still unregister only this installation's owned keys.
+        try:
+            if home.exists():
+                wait_for_shutdown(home)
+            start = time.perf_counter()
+            finish = install._finish
+            with patch.object(install, "_finish", lambda root, digest, pid, **opts: finish(root, digest, "", **opts)):
+                with install._uninstall(target, menu) as helper:
+                    if helper.wait(timeout=60):
+                        raise RuntimeError("failed to remove trial program")
+        except BaseException:
+            install._release(install.HOST_KEYS, target / install.MANIFEST)
+            raise
+        summary["uninstall_ms"] = round((time.perf_counter() - start) * 1000)
+    if (target.exists() or menu.exists() or any(map(install._Registry.occupied, install.HOST_KEYS))
+            or files != {p: install._digest(p) for p in install._files(home)}):
+        raise AssertionError("uninstall changed user data or left program artifacts")
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--simulate-unlocked", action="store_true",
+                        help="only if Chrome reports locked, substitute idle signals in an isolated extension copy")
+    args = parser.parse_args()
+    if (REGULAR / ".onceseen-build").read_text("ascii").strip() != "installable":
+        raise SystemExit("Build the regular Windows directory package first.")
+    parent = ROOT / ".local"
+    if parent.resolve() != parent:
+        raise SystemExit("refusing linked trial directory")
+    with tempfile.TemporaryDirectory(dir=parent, prefix="standard-") as directory:
+        summary = run(Path(directory), args.simulate_unlocked)
+    print(json.dumps(summary), flush=True)
+
+
+if __name__ == "__main__":
+    main()
